@@ -27,12 +27,13 @@ import io
 import json
 import mimetypes
 import random
+import sys
 import threading
 import time
 import webbrowser
 import zipfile
 from collections import Counter, defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import NamedTuple
@@ -228,6 +229,18 @@ def accepts_gzip(accept_encoding):
         if name.strip().lower() == "gzip":
             return params.replace(" ", "").lower() not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
     return False
+
+
+def request_line(method, path, status, started, user):
+    """One log line. The path comes without its query string; control characters and spaces in anything the client
+    chose are escaped, so a request can't forge a second line."""
+    def clean(text):
+        return "".join(c if c.isprintable() and c != " " else f"%{ord(c):02X}" for c in text)[:300] or "-"
+
+    now = datetime.now(timezone.utc)
+    ms = int(1000 * (time.monotonic() - started))
+    return (f"{now:%Y-%m-%dT%H:%M:%SZ} {clean(method)} {clean(path.split('?', 1)[0])} {int(status)} {ms}ms "
+            f"{clean(user)}\n")
 
 
 def key_view(item):
@@ -662,11 +675,12 @@ def _item_detail(store, item_id, peeker, audit):
             "history": history, "revisions": revisions, "peeked": peeked}
 
 
-def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies=False):
+def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies=False, request_log=None):
     """Request handler. With ``accounts`` (a ``farhang.accounts.Accounts``) API routes need sign-in: the
     ``fb_session`` cookie from /api/login, or ``Authorization: Basic`` for scripts. Never sends ``WWW-Authenticate``,
     so browsers show the in-page login form instead of the Basic-auth popup. Nothing sends an item's key before the
     reviewer's blind answer. ``audit`` records admin and sign-in events; in-memory unless ``serve`` put it on disk.
+    ``request_log`` (a text stream) gets one line per request, except health checks and static files.
     """
     from .accounts import AccountError, AuditLog
     from .sessions import Sessions
@@ -676,8 +690,23 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
     attempts = _LoginAttempts()
 
     class Handler(BaseHTTPRequestHandler):
+        _started, _log_user, command = None, "-", None  # an over-long request line is answered before parsing
+
         def log_message(self, *args):
-            pass
+            pass  # the base class prints the whole request line, query string included; log_request replaces it
+
+        def parse_request(self):
+            self._started, self._log_user = time.monotonic(), "-"
+            return super().parse_request()
+
+        def log_request(self, code="-", size="-"):  # called by send_response, also for errors the base class sends
+            path = getattr(self, "path", "")
+            bare = path.split("?", 1)[0]
+            if request_log is None or bare == "/healthz" or bare.startswith("/static/"):
+                return
+            started = self._started if self._started is not None else time.monotonic()
+            request_log.write(request_line(self.command or "-", path, code, started, self._log_user))
+            request_log.flush()
 
         # ---------------------------------------------------------- auth and headers
 
@@ -716,6 +745,13 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             return user
 
         def _resolve_user(self):
+            """``_find_user``, noting the name for the request log."""
+            user = self._find_user()
+            if user:
+                self._log_user = user["name"]
+            return user
+
+        def _find_user(self):
             """The signed-in account dict (+ the session token as ``_token``), or None."""
             if accounts is None:
                 return {}
@@ -817,6 +853,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                     audit.record(name, "login_failed", name)
                 return self._json(401, {"error": "wrong name or password"})
             attempts.success(name, ip)
+            self._log_user = name
             accounts.record_login(name)
             audit.record(name, "login", name)
             token = sessions.create(name, ip, self.headers.get("User-Agent", ""),
@@ -829,6 +866,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 session = sessions.get(token)
                 sessions.revoke(token)
                 if session:
+                    self._log_user = session["name"]
                     audit.record(session["name"], "logout", session["name"])
             self._json(200, {"ok": True}, extra=self._cookie_headers(None))
 
@@ -1049,7 +1087,8 @@ def serve(data_dir, reviews_dir=REVIEWS_DIR, host="127.0.0.1", port=8766, open_b
             raise SystemExit(str(exc))
     elif host not in ("127.0.0.1", "localhost", "::1"):
         print("warning: serving beyond localhost without --users; anyone who can reach it can review as anyone")
-    server = ThreadingHTTPServer((host, port), make_handler(store, accounts, sessions, audit, secure_cookies))
+    server = ThreadingHTTPServer((host, port), make_handler(store, accounts, sessions, audit, secure_cookies,
+                                                            request_log=sys.stdout))
     url = f"http://{host}:{server.server_address[1]}/"
     print(f"FarhangBench review at {url} — reviews are saved to {reviews_dir}"
           f"{' — sign-in required' if accounts else ''} (Ctrl+C to stop)", flush=True)

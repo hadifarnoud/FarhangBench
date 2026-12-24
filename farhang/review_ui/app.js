@@ -88,7 +88,7 @@ const S = {
     track: store.get("fb-track", ""), task: store.get("fb-task", ""), q: "",
   },
   limit: 200,
-  cur: null,                // { id, item, key, choice, verdict, flags }
+  cur: null,                // { id, item: queue row, view: full item from /api/items/<id>, key, choice, verdict, flags }
   routeToken: 0,
   reviewers: null,          // admin cache: /api/admin/reviewers
   sources: null,            // admin cache: sources from /api/progress
@@ -638,25 +638,23 @@ function renderPaneIntro() {
 
 async function openItem(id, stale) {
   const it = (S.items || []).find(x => x.id === id);
-  S.cur = { id, item: it, key: null, choice: null, verdict: null, flags: new Set() };
+  const cur = S.cur = { id, item: it, view: null, key: null, choice: null, verdict: null, flags: new Set() };
   renderQueue(); scrollQueueToSel();
   const inner = $("#pane-inner");
   if (!it) {
     return mount(inner, html`<div class="card empty"><b>Not in your queue</b><p>There's no item <code>${id}</code> for you to review. It may not exist, or you're its author.</p>
       ${isAdmin() ? html`<a class="btn" href="#/admin/items/${enc(id)}">Open in the admin audit view</a>` : ""}</div>`);
   }
-  if (it.answered) {
-    mount(inner, html`<div class="boot"><span class="spinner"></span></div>`);
-    try {
-      const key = await api(withWho(`/api/key?id=${enc(id)}`));
-      if (stale() || !S.cur || S.cur.id !== id) return;
-      S.cur.key = key;
-      S.cur.verdict = (key.review || {}).verdict || null;
-      S.cur.flags = new Set((key.review || {}).flags || []);
-      return renderKeyPane();
-    } catch (e) { if (stale()) return; }
-  }
-  renderBlindPane();
+  mount(inner, html`<div class="boot" aria-busy="true"><span class="spinner" aria-hidden="true"></span><span class="sr-only">Loading the item</span></div>`);
+  const view = await api(withWho(`/api/items/${enc(id)}`));
+  if (stale() || S.cur !== cur) return;
+  cur.view = view;
+  it.answered = !!view.key;  // the listing may be minutes old
+  if (!view.key) return renderBlindPane();
+  cur.key = view.key;
+  cur.verdict = (view.key.review || {}).verdict || null;
+  cur.flags = new Set((view.key.review || {}).flags || []);
+  renderKeyPane();
 }
 
 function neighbours() {
@@ -693,17 +691,17 @@ function itemBody(it) {
 const optionsOf = it => it.format === "mcq" ? it.options || [] : it.format === "judgment" ? it.labels || [] : null;
 
 function renderBlindPane() {
-  const it = S.cur.item, inner = $("#pane-inner");
-  const opts = optionsOf(it);
+  const it = S.cur.item, v = S.cur.view, inner = $("#pane-inner");
+  const opts = optionsOf(v);
   let answer;
   if (it.peeked) {
     answer = html`<div class="notice t-violet"><span class="notice-icon">!</span><div>You've seen this item's key in the admin audit view, so your answer wouldn't be blind. Leave this one to other reviewers.</div></div>`;
   } else {
     answer = html`<div class="answer-card">
       <h2 class="label">Your answer <span class="fa">پاسخ شما</span><span class="dot-sep" aria-hidden="true">·</span><span class="muted"> before you see the key</span></h2>
-      ${opts ? html`<div class="options" role="radiogroup" aria-label="Options" dir="${it.lang === "en" ? "ltr" : "rtl"}">${opts.map((o, i) => html`<button type="button" class="option" role="radio" aria-checked="false" data-act="pick" data-i="${i}">
+      ${opts ? html`<div class="options" role="radiogroup" aria-label="Options" dir="${v.lang === "en" ? "ltr" : "rtl"}">${opts.map((o, i) => html`<button type="button" class="option" role="radio" aria-checked="false" data-act="pick" data-i="${i}">
           <kbd>${i < 9 ? i + 1 : ""}</kbd><span class="opt-text" dir="auto">${o}</span></button>`)}</div>`
-        : it.format === "generation" ? html`<textarea class="input answer-input" id="ans" dir="auto" aria-label="Your answer" placeholder="Optional: write your own answer. Generation items are scored by a rubric, so your verdict on the rubric is what counts."></textarea>`
+        : v.format === "generation" ? html`<textarea class="input answer-input" id="ans" dir="auto" aria-label="Your answer" placeholder="Optional: write your own answer. Generation items are scored by a rubric, so your verdict on the rubric is what counts."></textarea>`
         : html`<input class="input answer-input" id="ans" dir="auto" aria-label="Your answer" placeholder="Type your answer" autocomplete="off" spellcheck="false">`}
       <div class="actions">
         <button class="btn primary" data-act="submit-blind" id="submit-blind">Submit answer <kbd>↵</kbd></button>
@@ -713,7 +711,7 @@ function renderBlindPane() {
       <div class="err-box" id="pane-err"></div>
     </div>`;
   }
-  mount(inner, html`<article>${itemHeader(it, steps(1))}${itemBody(it)}${answer}</article>`);
+  mount(inner, html`<article>${itemHeader(it, steps(1))}${itemBody(v)}${answer}</article>`);
   $("#pane").scrollTop = 0; window.scrollTo(0, 0);
   if (it.own_source && !it.peeked) $("#pane-err").before(mount(document.createElement("div"), html`<div class="notice t-info"><span class="notice-icon">i</span><div>You're an author of this dataset, so your verdict won't count towards validation; your flags are still shown to admins.</div></div>`));
   const input = $("#ans");
@@ -732,14 +730,14 @@ function paneError(text) {
 ACT["submit-blind"] = () => submitBlind(false);
 ACT.idk = () => submitBlind(true);
 async function submitBlind(dontKnow) {
-  const cur = S.cur; if (!cur || cur.key || cur.busy) return;
-  const it = cur.item;
+  const cur = S.cur; if (!cur || !cur.view || cur.key || cur.busy) return;
+  const it = cur.item, v = cur.view;
   let answer = null;
   if (!dontKnow) {
-    if (it.format === "mcq") answer = cur.choice;
-    else if (it.format === "judgment") answer = cur.choice === null ? null : it.labels[cur.choice];
+    if (v.format === "mcq") answer = cur.choice;
+    else if (v.format === "judgment") answer = cur.choice === null ? null : v.labels[cur.choice];
     else answer = ($("#ans") || {}).value ? $("#ans").value.trim() : "";
-    if ((answer === null || answer === "") && it.format !== "generation") return paneError("Pick or type an answer, or press “I don't know”.");
+    if ((answer === null || answer === "") && v.format !== "generation") return paneError("Pick or type an answer, or press “I don't know”.");
   }
   cur.busy = true;
   $$("#submit-blind, #idk-btn").forEach(b => { b.disabled = true; });
@@ -793,16 +791,16 @@ function keyBlock(it, key, mine, showMine = true) {
 }
 
 function renderKeyPane() {
-  const cur = S.cur, it = cur.item, key = cur.key, rv = key.review || {};
+  const cur = S.cur, it = cur.item, v = cur.view, key = cur.key, rv = key.review || {};
   const mine = rv.blind_answer;
   const result = rv.blind_correct === true ? html`<div class="result t-ok"><span class="result-icon">✓</span>Your blind answer matches the key.</div>`
     : rv.blind_correct === false ? html`<div class="result t-bad"><span class="result-icon">✗</span>${mine === null || mine === "" ? "You didn't know the answer." : "Your blind answer differs from the key. Is the key wrong, or is your answer?"}</div>`
     : html`<div class="result t-info"><span class="result-icon">i</span>Judge whether the key, rubric and reference describe a good answer.</div>`;
   const vb = v => html`<button type="button" class="vbtn v-${v}" data-act="verdict" data-v="${v}" aria-pressed="${String(cur.verdict === v)}">
     <span class="vicon" aria-hidden="true">${VERDICT_ICON[v]}</span><span class="vtext"><b>${VERDICT[v]}</b><span class="fa">${VERDICT_FA[v]}</span></span><kbd>${v[0].toUpperCase()}</kbd></button>`;
-  mount($("#pane-inner"), html`<article>${itemHeader(it, steps(2))}${itemBody(it)}${result}
+  mount($("#pane-inner"), html`<article>${itemHeader(it, steps(2))}${itemBody(v)}${result}
     ${it.own_source ? html`<div class="notice t-info block"><span class="notice-icon">i</span><div>You're an author of this dataset, so your verdict won't count towards validation; your flags are still shown to admins.</div></div>` : ""}
-    ${keyBlock(it, key, mine)}
+    ${keyBlock(v, key, mine)}
     <section class="verdict-card" aria-labelledby="vh">
       <h2 class="label" id="vh">Is the key correct? <span class="fa">آیا پاسخ رسمی درست است؟</span></h2>
       <div class="verdicts" role="group" aria-label="Verdict">${vb("correct")}${vb("wrong")}${vb("unsure")}</div>

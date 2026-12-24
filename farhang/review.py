@@ -21,6 +21,7 @@ reviewed too, as an audit.
 """
 
 import base64
+import gzip
 import io
 import json
 import mimetypes
@@ -166,6 +167,9 @@ class _LoginAttempts:
 
 _lock = threading.Lock()
 _BLIND_KEYS = ("id", "track", "task", "format", "lang", "context", "prompt", "options", "labels", "images")
+_PREVIEW_CHARS = 160  # of the prompt, in the queue listing
+_GZIP_MIN_BYTES = 1024
+_GZIP_TYPES = ("application/json", "text/")
 
 
 class _LoginBlocked(Exception):
@@ -185,6 +189,19 @@ def blind_view(item):
     view = {k: item[k] for k in _BLIND_KEYS if k in item}
     view["source"] = source_of(item)
     return view
+
+
+def preview(text):
+    return text if len(text) <= _PREVIEW_CHARS else text[:_PREVIEW_CHARS] + "…"
+
+
+def accepts_gzip(accept_encoding):
+    """Whether an ``Accept-Encoding`` header allows gzip (``gzip;q=0`` refuses it)."""
+    for part in (accept_encoding or "").split(","):
+        name, _, params = part.partition(";")
+        if name.strip().lower() == "gzip":
+            return params.replace(" ", "").lower() not in ("q=0", "q=0.0", "q=0.00", "q=0.000")
+    return False
 
 
 def key_view(item):
@@ -259,6 +276,8 @@ class ReviewStore:
         return bool(self.peeks) and self.peeks.has(reviewer, f"{item_id}@{item_hash}")
 
     def listing(self, reviewer):
+        """The reviewer's queue: just what the list needs. Empty and false fields are left out; ``item`` returns
+        the rest of one item."""
         index, merged, gated = self.index(), self.reviews().merged, review_required_sources()
         out = []
         for it in index.items.values():
@@ -269,26 +288,35 @@ class ReviewStore:
                 continue  # authors don't validate their own items
             own_source = reviewer in authors_of(it)  # a dataset's authors may review it, but their verdict won't count
             st = item_status(it, reviews)
-            out.append(dict(blind_view(it), status=st["status"], verdicts=st["verdicts"], gated=source_of(it) in gated,
-                            answered="blind_answer" in mine, my_verdict=mine.get("verdict"),
-                            my_flags=mine.get("flags", []),
-                            my_time=max(mine.get("blind_time", ""), mine.get("verdict_time", "")) or None,
-                            peeked=self._peeked(reviewer, it["id"], item_hash),
-                            own_source=own_source))
+            row = {"id": it["id"], "track": it["track"], "task": it["task"], "format": it["format"],
+                   "lang": it["lang"], "source": source_of(it), "status": st["status"],
+                   "prompt": preview(it["prompt"])}
+            optional = {"verdicts": st["verdicts"], "gated": source_of(it) in gated, "answered": "blind_answer" in mine,
+                        "my_verdict": mine.get("verdict"), "my_flags": mine.get("flags"),
+                        "my_time": max(mine.get("blind_time", ""), mine.get("verdict_time", "")),
+                        "peeked": self._peeked(reviewer, it["id"], item_hash), "own_source": own_source}
+            row.update((k, v) for k, v in optional.items() if v)
+            out.append(row)
         order = {t: i for i, t in enumerate(TASKS)}
         out.sort(key=lambda it: (it["source"] != NATIVE_SOURCE, order.get(it["task"], len(order)), it["id"]))
         return out
 
-    def reveal(self, reviewer, item_id):
-        """The key and this reviewer's review, or None if they have not answered blind yet."""
+    def item(self, reviewer, item_id):
+        """One item as this reviewer may see it: the blind view, plus ``key`` once they have answered blind.
+        None if there is no such item."""
         index = self.index()
         item = index.items.get(item_id)
         if item is None:
             return None
+        view = blind_view(item)
         mine = self.reviews().merged.get((item_id, index.hashes[item_id]), {}).get(reviewer, {})
-        if "blind_answer" not in mine:
-            return None
-        return dict(key_view(item), review=mine)
+        if "blind_answer" in mine:
+            view["key"] = dict(key_view(item), review=mine)
+        return view
+
+    def reveal(self, reviewer, item_id):
+        """The key and this reviewer's review, or None if they have not answered blind yet."""
+        return (self.item(reviewer, item_id) or {}).get("key")
 
     def record_blind(self, reviewer, item_id, answer):
         with _lock:
@@ -495,11 +523,11 @@ def _me_stats(store, accounts, reviewer):
                "per_day": [{"date": d.isoformat(), "n": 0} for d in days]}
     queue = {"native": 0, "gated": 0, "reference": 0}
     for it in store.listing(reviewer):
-        if it["my_verdict"] or it["status"] in ("retired", "outdated"):
+        if it.get("my_verdict") or it["status"] in ("retired", "outdated"):
             continue
         if it["source"] == NATIVE_SOURCE:
             queue["native"] += 1
-        elif it["gated"]:
+        elif it.get("gated"):
             queue["gated"] += 1
         else:
             queue["reference"] += 1
@@ -634,6 +662,11 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
 
         def _send(self, code, body, ctype="application/json; charset=utf-8", extra=(), cache="no-store"):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
+            if len(data) > _GZIP_MIN_BYTES and ctype.startswith(_GZIP_TYPES):
+                extra = [*extra, ("Vary", "Accept-Encoding")]
+                if accepts_gzip(self.headers.get("Accept-Encoding")):
+                    data = gzip.compress(data, compresslevel=6, mtime=0)
+                    extra.append(("Content-Encoding", "gzip"))
             # A sliding expiry the cookie hasn't heard about yet: re-send it with the remaining seconds.
             renewed = getattr(self, "_renew_cookie", None)
             if renewed and renewed[0]:
@@ -649,7 +682,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             self.wfile.write(data)
 
         def _json(self, code, obj, extra=()):
-            self._send(code, json.dumps(obj, ensure_ascii=False), extra=extra)
+            self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), extra=extra)
 
         def _admin_ok(self, user):
             """Local mode treats everyone as an admin; with accounts it takes the admin role."""
@@ -795,6 +828,11 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 if not reviewer:
                     return self._json(400, {"error": "reviewer name required"})
                 return self._json(200, store.listing(reviewer))
+            if url.path.startswith("/api/items/"):
+                if not reviewer:
+                    return self._json(400, {"error": "reviewer name required"})
+                view = store.item(reviewer, unquote(url.path[len("/api/items/"):]))
+                return self._json(200, view) if view else self._json(404, {"error": "no such item"})
             if url.path == "/api/key":
                 key = store.reveal(reviewer, qs.get("id", ""))
                 return self._json(200, key) if key else self._json(403, {"error": "answer the item blind first"})

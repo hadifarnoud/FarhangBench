@@ -49,13 +49,13 @@ FLAGS = {
     "sensitive": "Offensive or sensitive",
 }
 # Metadata that reviews themselves change, so editing it must not invalidate them.
-_UNHASHED_METADATA = ("status", "human_agreement", "author")
+UNHASHED_METADATA = ("status", "human_agreement", "author")
 
 
 def content_hash(item):
     """Short hash of everything a reviewer judges: the item minus bookkeeping fields."""
     clean = {k: v for k, v in item.items() if not k.startswith("_")}
-    clean["metadata"] = {k: v for k, v in clean.get("metadata", {}).items() if k not in _UNHASHED_METADATA}
+    clean["metadata"] = {k: v for k, v in clean.get("metadata", {}).items() if k not in UNHASHED_METADATA}
     blob = json.dumps(clean, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 

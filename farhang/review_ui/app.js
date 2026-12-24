@@ -597,6 +597,8 @@ ACT.show = el => {
 };
 ACT.more = () => { S.limit += 300; renderQueue(); };
 
+const CHANGED_CHIP = html`<span class="chip t-warn" title="Edited after you reviewed it; please review the new version">changed since your review</span>`;
+
 function renderQueue() {
   const list = $("#queue-list"); if (!list) return;
   const rows = queue();
@@ -612,7 +614,8 @@ function renderQueue() {
       <div class="qrow-top"><span class="dot st-${it.status}" title="${STATUS[it.status] || it.status}"></span><code>${it.id}</code><span class="task">${it.task}</span>
         ${it.my_verdict ? html`<span class="chip v-${it.my_verdict}">${VERDICT_ICON[it.my_verdict]} ${VERDICT[it.my_verdict]}</span>`
           : it.peeked ? html`<span class="chip t-violet" title="You saw the key in the admin view">key seen</span>`
-          : it.answered ? html`<span class="chip t-info">answered</span>` : ""}</div>
+          : it.answered ? html`<span class="chip t-info">answered</span>`
+          : it.changed ? CHANGED_CHIP : ""}</div>
       <div class="qrow-text clamp2" dir="auto">${it.prompt}</div></a>`)}
     ${rows.length > shown.length ? html`<div class="queue-more"><button class="btn sm" data-act="more">Show more (${n(rows.length - shown.length)} left)</button></div>` : ""}
     ${rows.length ? "" : html`<div class="empty"><div class="empty-icon" aria-hidden="true">✓</div><b>${S.filters.show === "todo" ? "Nothing left to do here" : "No items"}</b>
@@ -650,6 +653,7 @@ async function openItem(id, stale) {
   if (stale() || S.cur !== cur) return;
   cur.view = view;
   it.answered = !!view.key;  // the listing may be minutes old
+  if (view.key) it.changed = false;
   if (!view.key) return renderBlindPane();
   cur.key = view.key;
   cur.verdict = (view.key.review || {}).verdict || null;
@@ -711,7 +715,8 @@ function renderBlindPane() {
       <div class="err-box" id="pane-err"></div>
     </div>`;
   }
-  mount(inner, html`<article>${itemHeader(it, steps(1))}${itemBody(v)}${answer}</article>`);
+  const changed = it.changed ? html`<div class="notice t-warn block"><span class="notice-icon">!</span><div>This item changed since your review, so your earlier answer no longer counts. Please review the new version.</div></div>` : "";
+  mount(inner, html`<article>${itemHeader(it, steps(1))}${changed}${itemBody(v)}${answer}</article>`);
   $("#pane").scrollTop = 0; window.scrollTo(0, 0);
   if (it.own_source && !it.peeked) $("#pane-err").before(mount(document.createElement("div"), html`<div class="notice t-info"><span class="notice-icon">i</span><div>You're an author of this dataset, so your verdict won't count towards validation; your flags are still shown to admins.</div></div>`));
   const input = $("#ans");
@@ -744,6 +749,7 @@ async function submitBlind(dontKnow) {
   try {
     const key = await api("/api/blind", { reviewer: S.reviewer, item_id: it.id, answer, version: v.version });
     it.answered = true;
+    it.changed = false;
     if (S.cur !== cur) return;
     cur.key = key; cur.busy = false;
     cur.verdict = (key.review || {}).verdict || null;
@@ -964,7 +970,7 @@ async function viewMe(view, stale) {
   const [stats] = await Promise.all([api(withWho("/api/me/stats")), loadItems()]);
   if (stale()) return;
   view.dataset.screen = "me";
-  const done = (S.items || []).filter(it => it.answered || it.my_verdict).sort((a, b) => String(b.my_time || "").localeCompare(String(a.my_time || "")));
+  const done = (S.items || []).filter(it => it.answered || it.my_verdict || it.changed).sort((a, b) => String(b.my_time || "").localeCompare(String(a.my_time || "")));
   const q = stats.queue || {};
   const vc = { correct: 0, wrong: 0, unsure: 0 };
   done.forEach(it => { if (it.my_verdict) vc[it.my_verdict]++; });
@@ -991,7 +997,7 @@ async function viewMe(view, stale) {
     <div class="card">${done.length ? html`<ul class="feed">${done.slice(0, 300).map(it => html`<li class="clickable" data-href="#/review/${enc(it.id)}" tabindex="0">
         <div class="when"><b>${ago(it.my_time)}</b>${stamp(it.my_time)}</div>
         <div class="what"><div class="line1"><a href="#/review/${enc(it.id)}"><code>${it.id}</code></a><span class="faint">${it.task}</span>
-          ${it.my_verdict ? html`<span class="chip v-${it.my_verdict}">${VERDICT_ICON[it.my_verdict]} ${VERDICT[it.my_verdict]}</span>` : html`<span class="chip t-info">answered, no verdict yet</span>`}
+          ${it.my_verdict ? html`<span class="chip v-${it.my_verdict}">${VERDICT_ICON[it.my_verdict]} ${VERDICT[it.my_verdict]}</span>` : it.changed ? CHANGED_CHIP : html`<span class="chip t-info">answered, no verdict yet</span>`}
           ${(it.my_flags || []).map(f => html`<span class="chip flag">${META.flags[f] || f}</span>`)}
           <span class="spacer"></span><span class="chip st-${it.status}">${STATUS[it.status] || it.status}</span></div>
           <div class="prompt clamp2" dir="auto">${it.prompt}</div></div></li>`)}</ul>
@@ -1243,6 +1249,23 @@ document.addEventListener("keydown", e => {  // keyboard open for item rows
   if (row && e.target === row && e.key === "Enter") { e.preventDefault(); ACT["audit-open"](row, e); }
 });
 
+function fieldValue(v) {
+  if (v === undefined || v === null) return html`<span class="faint">(none)</span>`;
+  if (Array.isArray(v) && v.every(x => typeof x !== "object")) return html`<ol class="rev-list">${v.map(x => html`<li dir="auto">${x}</li>`)}</ol>`;
+  return html`<span dir="auto">${typeof v === "object" ? JSON.stringify(v) : v}</span>`;
+}
+function revisionBlock(r) {
+  const changes = r.changes === null
+    ? html`<p class="faint">${r.first_seen ? "First recorded version." : "Reviewed before versions were recorded; its content isn't available."}</p>`
+    : html`<div class="table-wrap"><table class="table responsive"><thead><tr><th>Field</th><th>Before</th><th>After</th></tr></thead><tbody>${r.changes.map(c => html`<tr>
+        <td data-label="Field"><code>${c.field}</code></td><td data-label="Before" class="rev-before">${fieldValue(c.before)}</td>
+        <td data-label="After" class="rev-after">${fieldValue(c.after)}</td></tr>`)}</tbody></table></div>`;
+  return html`<section class="revision" data-version="${r.version}">
+    <div class="line1"><b>v${r.version}</b>${r.current ? html`<span class="chip t-ok">current</span>` : ""}
+      <span class="faint">${r.first_seen ? html`first seen ${stamp(r.first_seen)}` : "date unknown"} · ${plural(r.reviews, "review")}</span>
+      <code class="faint">${r.hash.slice(0, 10)}</code></div>${changes}</section>`;
+}
+
 async function viewItemAudit(view, id, stale) {
   if (await needsPeekConfirm(id)) {
     if (stale()) return;
@@ -1300,12 +1323,14 @@ async function viewItemAudit(view, id, stale) {
     </div>
     <h2 class="section-title">Reviews <span class="muted">${plural(d.reviews.length, "reviewer")} on the current version</span></h2>
     <div class="card review-cards">${d.reviews.length ? d.reviews.map(reviewCard) : html`<div class="empty"><b>No reviews yet</b><p>Nobody has answered this version of the item.</p></div>`}</div>
+    <h2 class="section-title">Revisions <span class="muted">${plural(d.revisions.length, "version")} · editing an item resets its reviews</span></h2>
+    <div class="card" id="revisions">${[...d.revisions].reverse().map(revisionBlock)}</div>
     ${d.history.length ? html`<details class="card section-gap"><summary>Older versions <span class="muted">${plural(d.history.length, "record")} on earlier edits of this item</span></summary>
-      <div class="table-wrap"><table class="table responsive"><thead><tr><th>Time</th><th>Reviewer</th><th>Record</th><th>Details</th></tr></thead><tbody>${d.history.map(h => html`<tr>
-        <td data-label="Time">${stamp(h.time)}</td><td>${reviewerLink(h.reviewer)}</td>
+      <div class="table-wrap"><table class="table responsive"><thead><tr><th>Time</th><th>Version</th><th>Reviewer</th><th>Record</th><th>Details</th></tr></thead><tbody>${d.history.map(h => html`<tr>
+        <td data-label="Time">${stamp(h.time)}</td><td data-label="Version">v${h.version}</td><td>${reviewerLink(h.reviewer)}</td>
         <td>${h.type === "blind" ? html`Blind answer ${h.correct === true ? html`<span class="tick">✓</span>` : h.correct === false ? html`<span class="cross">✗</span>` : ""}` : html`<span class="chip v-${h.verdict}">${VERDICT[h.verdict] || h.verdict}</span>`}</td>
         <td><span class="fa" dir="auto">${h.type === "blind" ? (h.answer === null ? "I don't know" : typeof h.answer === "number" ? `option ${(h.answer_shown ?? h.answer) + 1}` : h.answer) : h.comment || ""}</span>
-          ${(h.flags || []).map(f => html` <span class="chip flag">${META.flags[f] || f}</span>`)}<div class="cell-sub mono">${String(h.item_hash || "").slice(0, 10)}</div></td></tr>`)}</tbody></table></div></details>` : ""}
+          ${(h.flags || []).map(f => html` <span class="chip flag">${META.flags[f] || f}</span>`)}</td></tr>`)}</tbody></table></div></details>` : ""}
   </div>`);
 }
 

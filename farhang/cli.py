@@ -16,8 +16,8 @@ from .external import SOURCES, write_external
 from .models import DEFAULT_MAX_TOKENS, make_model
 from .report import mcq_mode, markdown_report, source_of, summarize
 from .runner import run
-from .validation import REVIEWS_DIR, statuses
 from .taxonomy import NATIVE_SOURCE
+from .validation import REVIEWS_DIR, statuses
 from .weights import DEFAULT_PATH as DEFAULT_WEIGHTS, Weights
 
 DEFAULT_DATA = Path(__file__).resolve().parent.parent / "data"

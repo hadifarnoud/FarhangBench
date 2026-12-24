@@ -742,7 +742,7 @@ async function submitBlind(dontKnow) {
   cur.busy = true;
   $$("#submit-blind, #idk-btn").forEach(b => { b.disabled = true; });
   try {
-    const key = await api("/api/blind", { reviewer: S.reviewer, item_id: it.id, answer });
+    const key = await api("/api/blind", { reviewer: S.reviewer, item_id: it.id, answer, version: v.version });
     it.answered = true;
     if (S.cur !== cur) return;
     cur.key = key; cur.busy = false;
@@ -752,6 +752,11 @@ async function submitBlind(dontKnow) {
     renderKeyPane();
   } catch (e) {
     cur.busy = false;
+    if (e.data.stale && S.cur === cur) {  // the item changed under us: show the new version
+      toast(e.message, "error");
+      await loadItems(true);
+      return route();
+    }
     $$("#submit-blind, #idk-btn").forEach(b => { b.disabled = false; });
     paneError(e.message);
   }
@@ -807,7 +812,7 @@ function renderKeyPane() {
       <h2 class="label">Problems with the item <span class="muted">· optional</span></h2>
       <div class="flag-chips">${Object.entries(META.flags).map(([k, label]) => html`<button type="button" class="fchip" data-act="flag" data-f="${k}" aria-pressed="${String(cur.flags.has(k))}">${label}</button>`)}</div>
       <div class="grid2">
-        <label class="field"><span>Correct answer, if the key is wrong</span><input class="input" id="sugg" dir="auto" value="${rv.suggested_answer || ""}" autocomplete="off"></label>
+        <label class="field"><span>Correct answer, if the key is wrong${v.format === "mcq" ? html` <span class="help">· write its text; other reviewers see another order</span>` : ""}</span><input class="input" id="sugg" dir="auto" value="${rv.suggested_answer || ""}" autocomplete="off"></label>
         <label class="field"><span>Comment and source</span><textarea class="input" id="comment" dir="auto" rows="2" placeholder="e.g. Dehkhoda gives …">${rv.comment || ""}</textarea></label>
       </div>
       <div class="actions">
@@ -1097,7 +1102,7 @@ function activityFeed(rows, { showReviewer = true } = {}) {
       ${(r.flags || []).map(f => html`<span class="chip flag">${META.flags[f] || f}</span>`)}</div>
       ${r.hidden ? html`<div class="cell-sub faint">hidden — <a href="#/admin/items/${enc(r.item_id)}">open the item to see answers</a></div>` : ""}
       ${r.prompt ? html`<div class="prompt clamp1" dir="auto">${r.prompt}</div>` : ""}
-      ${r.type === "blind" && r.answer !== null && r.answer !== undefined && r.answer !== "" ? html`<div class="cell-sub">Answered <span class="fa" dir="auto">${typeof r.answer === "number" ? `option ${r.answer + 1}` : r.answer}</span></div>` : ""}
+      ${r.type === "blind" && r.answer !== null && r.answer !== undefined && r.answer !== "" ? html`<div class="cell-sub">Answered <span class="fa" dir="auto">${typeof r.answer === "number" ? `option ${(r.answer_shown ?? r.answer) + 1}` : r.answer}</span></div>` : ""}
       ${r.type === "blind" && (r.answer === null || r.answer === "") ? html`<div class="cell-sub">Answered “I don't know”</div>` : ""}
       ${r.comment || r.suggested_answer ? html`<div class="comment">${r.suggested_answer ? html`<div>Suggests <span class="fa" dir="auto">${r.suggested_answer}</span></div>` : ""}${r.comment ? html`<div class="fa" dir="auto">${r.comment}</div>` : ""}</div>` : ""}
     </div></li>`)}</ul>`;
@@ -1264,7 +1269,7 @@ async function viewItemAudit(view, id, stale) {
         <div class="cell-sub">${rv.is_author ? html`<span class="chip t-warn">author · doesn't count</span>` : ""}</div></div></div>
       <div class="stack">
         <div><div class="k">Blind answer</div><div class="v">${"blind_answer" in rv
-          ? html`${rv.blind_correct === true ? html`<span class="tick">✓</span> ` : rv.blind_correct === false ? html`<span class="cross">✗</span> ` : ""}${fmtAnswer(it, rv.blind_answer) === null ? html`<span class="faint">I don't know</span>` : html`<span class="fa" dir="auto">${fmtAnswer(it, rv.blind_answer)}</span>`}
+          ? html`${rv.blind_correct === true ? html`<span class="tick">✓</span> ` : rv.blind_correct === false ? html`<span class="cross">✗</span> ` : ""}${fmtAnswer(it, rv.blind_answer) === null ? html`<span class="faint">I don't know</span>` : html`<span class="fa" dir="auto">${fmtAnswer(it, rv.blind_answer)}</span>${"answer_shown" in rv ? html` <span class="faint">(option ${rv.answer_shown + 1} in your order)</span>` : ""}`}
              <div class="cell-sub">${stamp(rv.blind_time)}</div>` : html`<span class="faint">—</span>`}</div></div>
         <div><div class="k">Verdict</div><div class="v">${rv.verdict ? html`<span class="chip v-${rv.verdict}">${VERDICT_ICON[rv.verdict]} ${VERDICT[rv.verdict]}</span> <span class="cell-sub">${stamp(rv.verdict_time)}</span>` : html`<span class="faint">No verdict yet</span>`}</div></div>
       </div>
@@ -1299,7 +1304,7 @@ async function viewItemAudit(view, id, stale) {
       <div class="table-wrap"><table class="table responsive"><thead><tr><th>Time</th><th>Reviewer</th><th>Record</th><th>Details</th></tr></thead><tbody>${d.history.map(h => html`<tr>
         <td data-label="Time">${stamp(h.time)}</td><td>${reviewerLink(h.reviewer)}</td>
         <td>${h.type === "blind" ? html`Blind answer ${h.correct === true ? html`<span class="tick">✓</span>` : h.correct === false ? html`<span class="cross">✗</span>` : ""}` : html`<span class="chip v-${h.verdict}">${VERDICT[h.verdict] || h.verdict}</span>`}</td>
-        <td><span class="fa" dir="auto">${h.type === "blind" ? (h.answer === null ? "I don't know" : typeof h.answer === "number" ? `option ${h.answer + 1}` : h.answer) : h.comment || ""}</span>
+        <td><span class="fa" dir="auto">${h.type === "blind" ? (h.answer === null ? "I don't know" : typeof h.answer === "number" ? `option ${(h.answer_shown ?? h.answer) + 1}` : h.answer) : h.comment || ""}</span>
           ${(h.flags || []).map(f => html` <span class="chip flag">${META.flags[f] || f}</span>`)}<div class="cell-sub mono">${String(h.item_hash || "").slice(0, 10)}</div></td></tr>`)}</tbody></table></div></details>` : ""}
   </div>`);
 }

@@ -93,7 +93,7 @@ class SignedInServerTest(unittest.TestCase):
         me = json.loads(self.call("/api/whoami", auth=auth)[1])
         self.assertEqual((me["reviewer"], me["role"], me["must_change"]), ("maryam", "admin", False))
         # The body claims to be someone else; the review is filed under the signed-in account.
-        code, _, _ = self.call("/api/blind", {"reviewer": "ali", "item_id": self.item["id"], "answer": 0}, auth=auth,
+        code, _, _ = self.call("/api/blind", {"reviewer": "ali", "item_id": self.item["id"], "answer": None}, auth=auth,
                                origin=f"https://{self.host}")  # behind a TLS ingress the origin is https
         self.assertEqual(code, 200)
         self.assertEqual([p.name for p in (self.tmp / "validation").iterdir()], ["maryam.jsonl"])

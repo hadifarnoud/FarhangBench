@@ -22,9 +22,11 @@ reviewed too, as an audit.
 
 import base64
 import gzip
+import hashlib
 import io
 import json
 import mimetypes
+import random
 import threading
 import time
 import webbrowser
@@ -191,6 +193,29 @@ def blind_view(item):
     return view
 
 
+def option_order(reviewer, item_id, item_hash, count):
+    """The order ``reviewer`` sees an MCQ item's options in: ``order[shown index] == stored index``. Most stored
+    items have the key first, so showing them as stored would teach reviewers to pick the first option. Seeded, so
+    one reviewer always sees one version of an item the same way."""
+    order = list(range(count))
+    seed = hashlib.sha256(f"{reviewer}|{item_id}|{item_hash}".encode("utf-8")).digest()
+    random.Random(seed).shuffle(order)
+    return order
+
+
+def as_shown(item, item_hash, reviewer):
+    """``(item, order)`` with an MCQ's options, key and distractor types in the reviewer's order. Other formats
+    come back unchanged with ``order`` None (judgment labels are a scale and stay in order)."""
+    if item["format"] != "mcq":
+        return item, None
+    order = option_order(reviewer, item["id"], item_hash, len(item["options"]))
+    shown = dict(item, options=[item["options"][i] for i in order],
+                 answer=dict(item["answer"], index=order.index(item["answer"]["index"])))
+    if "distractor_types" in item:
+        shown["distractor_types"] = [item["distractor_types"][i] for i in order]
+    return shown, order
+
+
 def preview(text):
     return text if len(text) <= _PREVIEW_CHARS else text[:_PREVIEW_CHARS] + "…"
 
@@ -209,6 +234,10 @@ def key_view(item):
     keys = ("answer", "reference", "rubric", "distractor_types")
     return dict({k: item[k] for k in keys if k in item}, gold=gold_summary(item), metadata=item["metadata"],
                 file=item.get("_source", ""))
+
+
+class StaleItem(Exception):
+    """A blind answer to a version of the item that is no longer current, or from a page too old to say which."""
 
 
 class _Index(NamedTuple):
@@ -272,6 +301,15 @@ class ReviewStore:
             append_record(self.reviews_dir, record)
             self._reviews = None
 
+    def shown_answer(self, reviewer, item_id, item_hash, answer):
+        """Where ``reviewer`` saw the stored MCQ option ``answer`` of one version of an item, or None."""
+        index = self.index()
+        item = index.items.get(item_id)
+        if not item or index.hashes[item_id] != item_hash or item["format"] != "mcq":
+            return None
+        order = option_order(reviewer, item_id, item_hash, len(item["options"]))
+        return order.index(answer) if isinstance(answer, int) and answer in order else None
+
     def _peeked(self, reviewer, item_id, item_hash):
         return bool(self.peeks) and self.peeks.has(reviewer, f"{item_id}@{item_hash}")
 
@@ -303,22 +341,30 @@ class ReviewStore:
 
     def item(self, reviewer, item_id):
         """One item as this reviewer may see it: the blind view, plus ``key`` once they have answered blind.
-        None if there is no such item."""
+        MCQ options, the key and the reviewer's answer are all in this reviewer's order (``option_order``).
+        ``version`` goes back with the blind answer. None if there is no such item."""
         index = self.index()
         item = index.items.get(item_id)
         if item is None:
             return None
-        view = blind_view(item)
-        mine = self.reviews().merged.get((item_id, index.hashes[item_id]), {}).get(reviewer, {})
+        item_hash = index.hashes[item_id]
+        shown, order = as_shown(item, item_hash, reviewer)
+        view = dict(blind_view(shown), version=item_hash)
+        mine = self.reviews().merged.get((item_id, item_hash), {}).get(reviewer, {})
         if "blind_answer" in mine:
-            view["key"] = dict(key_view(item), review=mine)
+            answer = mine["blind_answer"]
+            if order and answer in order:
+                mine = dict(mine, blind_answer=order.index(answer))
+            view["key"] = dict(key_view(shown), review=mine)
         return view
 
     def reveal(self, reviewer, item_id):
         """The key and this reviewer's review, or None if they have not answered blind yet."""
         return (self.item(reviewer, item_id) or {}).get("key")
 
-    def record_blind(self, reviewer, item_id, answer):
+    def record_blind(self, reviewer, item_id, answer, version=None):
+        """Record the first blind answer. For MCQ, ``answer`` is the position in the order ``item`` showed, stored as
+        the position in the data file; ``version`` is the one ``item`` returned."""
         with _lock:
             index = self.index()
             item = index.items.get(item_id)
@@ -330,8 +376,14 @@ class ReviewStore:
                 if self._peeked(reviewer, item_id, h):
                     raise PermissionError("you have seen this item's key in the admin view, "
                                           "so your blind answer would not be blind")
-                if item["format"] == "mcq" and answer is not None:
-                    answer = int(answer)
+                mcq_pick = item["format"] == "mcq" and answer is not None
+                if version != h and (version is not None or mcq_pick):
+                    raise StaleItem("this item changed or the page is out of date; reload and answer again")
+                if mcq_pick:
+                    order = option_order(reviewer, item_id, h, len(item["options"]))
+                    if not 0 <= int(answer) < len(order):
+                        raise ValueError("no such option")
+                    answer = order[int(answer)]
                 self._append({"type": "blind", "reviewer": reviewer, "item_id": item_id, "item_hash": h,
                               "answer": answer, "correct": blind_correct(item, answer)})
         return self.reveal(reviewer, item_id)
@@ -439,6 +491,9 @@ def _activity_rows(store, viewer=""):
         if rec["type"] == "blind":
             if reveal:
                 row.update(answer=rec.get("answer"), correct=rec.get("correct"))
+                if rec["reviewer"] == viewer:
+                    row["answer_shown"] = store.shown_answer(viewer, rec["item_id"], rec["item_hash"],
+                                                             rec.get("answer"))
         elif reveal:
             row.update(verdict=rec.get("verdict"), flags=rec.get("flags", []), comment=rec.get("comment", ""),
                        suggested_answer=rec.get("suggested_answer", ""))
@@ -535,6 +590,14 @@ def _me_stats(store, accounts, reviewer):
                                       "per_day")} | {"queue": queue}
 
 
+def _with_shown_answer(store, viewer, item_id, record, item_hash, field):
+    """``record``, plus ``answer_shown`` when it holds the viewer's own MCQ answer."""
+    if record["reviewer"] != viewer:
+        return record
+    shown = store.shown_answer(viewer, item_id, item_hash, record.get(field))
+    return record if shown is None else dict(record, answer_shown=shown)
+
+
 def _item_detail(store, item_id, peeker, audit):
     """The admin audit view of one item: blind view, key view, every reviewer's review, and old-version history.
     Looking at this page counts as a "peek": recorded, audited, and the peeker's blind answer is later refused."""
@@ -551,12 +614,14 @@ def _item_detail(store, item_id, peeker, audit):
         if "blind_answer" not in reviews.get(peeker, {}) and store.peeks.add(peeker, key):
             audit.record(peeker, "peek", key)
         peeked = store.peeks.has(peeker, key)
-    history = sorted((dict(rec, outdated=True) for rec in records
+    history = sorted((dict(_with_shown_answer(store, peeker, item_id, rec, rec.get("item_hash"), "answer"),
+                           outdated=True) for rec in records
                       if rec["item_id"] == item_id and rec.get("item_hash") != item_hash),
                      key=lambda r: r.get("time", ""), reverse=True)
     return {"item": {**blind_view(item), **key_view(item)},
             "status": item_status(item, reviews),
-            "reviews": [dict(review, is_author=name in authors) for name, review in sorted(reviews.items())],
+            "reviews": [dict(_with_shown_answer(store, peeker, item_id, review, item_hash, "blind_answer"),
+                             is_author=name in authors) for name, review in sorted(reviews.items())],
             "history": history, "peeked": peeked}
 
 
@@ -907,12 +972,15 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 if not reviewer:
                     raise ValueError("reviewer name required")
                 if url.path == "/api/blind":
-                    return self._json(200, store.record_blind(reviewer, body["item_id"], body.get("answer")))
+                    return self._json(200, store.record_blind(reviewer, body["item_id"], body.get("answer"),
+                                                              body.get("version")))
                 if url.path == "/api/verdict":
                     return self._json(200, store.record_verdict(
                         reviewer, body["item_id"], body.get("verdict"), body.get("flags", []),
                         body.get("comment", ""), body.get("suggested_answer", "")))
                 return self._json(404, {"error": "not found"})
+            except StaleItem as exc:
+                return self._json(409, {"error": str(exc), "stale": True})
             except AccountError as exc:
                 return self._json(400, {"error": str(exc)})
             except PermissionError as exc:

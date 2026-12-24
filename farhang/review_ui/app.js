@@ -649,11 +649,17 @@ async function openItem(id, stale) {
       ${isAdmin() ? html`<a class="btn" href="#/admin/items/${enc(id)}">Open in the admin audit view</a>` : ""}</div>`);
   }
   mount(inner, html`<div class="boot" aria-busy="true"><span class="spinner" aria-hidden="true"></span><span class="sr-only">Loading the item</span></div>`);
-  const view = await api(withWho(`/api/items/${enc(id)}`));
+  let view;
+  try { view = await api(withWho(`/api/items/${enc(id)}`)); } catch (e) {
+    if (stale() || S.cur !== cur) return;
+    return mount(inner, html`<div class="card empty"><b>Couldn't load this item</b><p>${e.message}</p><button class="btn" data-act="retry">Try again</button></div>`);
+  }
   if (stale() || S.cur !== cur) return;
   cur.view = view;
-  it.answered = !!view.key;  // the listing may be minutes old
+  // The listing may be minutes old: the item can have been answered, or edited, since.
+  if (!view.key && (it.answered || it.my_verdict)) Object.assign(it, { changed: true, my_verdict: null, my_flags: [] });
   if (view.key) it.changed = false;
+  it.answered = !!view.key;
   if (!view.key) return renderBlindPane();
   cur.key = view.key;
   cur.verdict = (view.key.review || {}).verdict || null;

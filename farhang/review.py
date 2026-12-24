@@ -32,9 +32,10 @@ from collections import Counter, defaultdict
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .data import ROOT, load_items
+from .data import ROOT, iter_files, load_items
 from .runner import gold_summary
 from .taxonomy import NATIVE_SOURCE, TASKS, TRACKS
 from .weights import review_required_sources
@@ -193,28 +194,76 @@ def key_view(item):
                 file=item.get("_source", ""))
 
 
+class _Index(NamedTuple):
+    """The items as of one state of the data files. Shared between requests, so nothing may mutate it."""
+
+    signature: tuple
+    items: dict  # id -> item
+    hashes: dict  # id -> content_hash of that item
+
+
+class _Reviews(NamedTuple):
+    """The review files as of one state of the reviews directory. Shared between requests, like ``_Index``."""
+
+    signature: tuple
+    records: list
+    merged: dict  # see merge_reviews
+
+
+def _signature(files):
+    """(path, mtime, size) of each file: changes whenever one is edited, added or removed."""
+    out = []
+    for file in files:
+        try:
+            st = file.stat()
+        except FileNotFoundError:
+            continue
+        out.append((str(file), st.st_mtime_ns, st.st_size))
+    return tuple(out)
+
+
 class ReviewStore:
-    """Items plus reviews, re-read on every call so edits made in ``farhang browse`` show up straight away.
-    ``peeks`` holds the admins who saw an item's key in the audit view (see ``Peeks``), whose blind answers can no
-    longer count for those versions."""
+    """Items plus reviews, cached until their files change, so edits made in ``farhang browse`` show up on the next
+    request. ``peeks`` holds the admins who saw an item's key in the audit view (see ``Peeks``), whose blind answers
+    can no longer count for those versions."""
 
     def __init__(self, data_dir, reviews_dir=REVIEWS_DIR, peeks=None):
         self.data_dir, self.reviews_dir, self.peeks = Path(data_dir), Path(reviews_dir), peeks
+        self._index, self._index_lock = None, threading.Lock()
+        self._reviews, self._reviews_lock = None, threading.Lock()
 
-    def items(self):
-        return {i["id"]: i for i in load_items(self.data_dir)}
+    def index(self):
+        """The current ``_Index``, rebuilt only when the data files changed."""
+        with self._index_lock:  # one build at a time; the other requests wait for it
+            signature = _signature(iter_files(self.data_dir))
+            if self._index is None or self._index.signature != signature:
+                items = {i["id"]: i for i in load_items(self.data_dir)}
+                self._index = _Index(signature, items, {k: content_hash(v) for k, v in items.items()})
+            return self._index
 
-    def merged(self):
-        return merge_reviews(load_records(self.reviews_dir))
+    def reviews(self):
+        """The current ``_Reviews``, re-read only when the review files changed."""
+        with self._reviews_lock:
+            signature = _signature(sorted(self.reviews_dir.glob("*.jsonl")))
+            if self._reviews is None or self._reviews.signature != signature:
+                records = load_records(self.reviews_dir)
+                self._reviews = _Reviews(signature, records, dict(merge_reviews(records)))
+            return self._reviews
+
+    def _append(self, record):
+        with self._reviews_lock:  # so no reader sees half a line
+            append_record(self.reviews_dir, record)
+            self._reviews = None
 
     def _peeked(self, reviewer, item_id, item_hash):
         return bool(self.peeks) and self.peeks.has(reviewer, f"{item_id}@{item_hash}")
 
     def listing(self, reviewer):
-        items, merged, gated = self.items(), self.merged(), review_required_sources()
+        index, merged, gated = self.index(), self.reviews().merged, review_required_sources()
         out = []
-        for it in items.values():
-            reviews = merged.get((it["id"], content_hash(it)), {})
+        for it in index.items.values():
+            item_hash = index.hashes[it["id"]]
+            reviews = merged.get((it["id"], item_hash), {})
             mine = reviews.get(reviewer, {})
             if it["metadata"].get("author") and reviewer_slug(it["metadata"]["author"]) == reviewer:
                 continue  # authors don't validate their own items
@@ -224,7 +273,7 @@ class ReviewStore:
                             answered="blind_answer" in mine, my_verdict=mine.get("verdict"),
                             my_flags=mine.get("flags", []),
                             my_time=max(mine.get("blind_time", ""), mine.get("verdict_time", "")) or None,
-                            peeked=self._peeked(reviewer, it["id"], content_hash(it)),
+                            peeked=self._peeked(reviewer, it["id"], item_hash),
                             own_source=own_source))
         order = {t: i for i, t in enumerate(TASKS)}
         out.sort(key=lambda it: (it["source"] != NATIVE_SOURCE, order.get(it["task"], len(order)), it["id"]))
@@ -232,30 +281,31 @@ class ReviewStore:
 
     def reveal(self, reviewer, item_id):
         """The key and this reviewer's review, or None if they have not answered blind yet."""
-        item = self.items().get(item_id)
+        index = self.index()
+        item = index.items.get(item_id)
         if item is None:
             return None
-        mine = self.merged().get((item_id, content_hash(item)), {}).get(reviewer, {})
+        mine = self.reviews().merged.get((item_id, index.hashes[item_id]), {}).get(reviewer, {})
         if "blind_answer" not in mine:
             return None
         return dict(key_view(item), review=mine)
 
     def record_blind(self, reviewer, item_id, answer):
         with _lock:
-            item = self.items().get(item_id)
+            index = self.index()
+            item = index.items.get(item_id)
             if item is None:
                 raise KeyError(item_id)
-            h = content_hash(item)
-            mine = self.merged().get((item_id, h), {}).get(reviewer, {})
+            h = index.hashes[item_id]
+            mine = self.reviews().merged.get((item_id, h), {}).get(reviewer, {})
             if "blind_answer" not in mine:  # the first blind answer stands
                 if self._peeked(reviewer, item_id, h):
                     raise PermissionError("you have seen this item's key in the admin view, "
                                           "so your blind answer would not be blind")
                 if item["format"] == "mcq" and answer is not None:
                     answer = int(answer)
-                append_record(self.reviews_dir, {"type": "blind", "reviewer": reviewer, "item_id": item_id,
-                                                 "item_hash": h, "answer": answer,
-                                                 "correct": blind_correct(item, answer)})
+                self._append({"type": "blind", "reviewer": reviewer, "item_id": item_id, "item_hash": h,
+                              "answer": answer, "correct": blind_correct(item, answer)})
         return self.reveal(reviewer, item_id)
 
     def record_verdict(self, reviewer, item_id, verdict, flags=(), comment="", suggested_answer=""):
@@ -267,24 +317,22 @@ class ReviewStore:
         with _lock:
             if self.reveal(reviewer, item_id) is None:
                 raise PermissionError("answer the item blind before judging its key")
-            item = self.items()[item_id]
-            append_record(self.reviews_dir, {"type": "verdict", "reviewer": reviewer, "item_id": item_id,
-                                             "item_hash": content_hash(item), "verdict": verdict,
-                                             "flags": sorted(set(flags)), "comment": comment.strip(),
-                                             "suggested_answer": suggested_answer.strip()})
+            self._append({"type": "verdict", "reviewer": reviewer, "item_id": item_id,
+                          "item_hash": self.index().hashes[item_id], "verdict": verdict, "flags": sorted(set(flags)),
+                          "comment": comment.strip(), "suggested_answer": suggested_answer.strip()})
         return self.reveal(reviewer, item_id)
 
     def progress(self, admin=False):
         """Status counts by track and task for native items, by source for the rest, plus open problems.
         Reviewer ``comments`` (with comments and suggested answers) only go to admins — other reviewers
         would see colleagues' work on items they may not have answered blind yet."""
-        items, merged = self.items(), self.merged()
+        index, merged = self.index(), self.reviews().merged
         rows = defaultdict(Counter)
         accuracy = defaultdict(list)
         reviewers = Counter()
         problems = []
-        for it in items.values():
-            reviews = merged.get((it["id"], content_hash(it)), {})
+        for it in index.items.values():
+            reviews = merged.get((it["id"], index.hashes[it["id"]]), {})
             st = item_status(it, reviews)
             group = it["task"] if source_of(it) == NATIVE_SOURCE else f"source:{source_of(it)}"
             if st["status"] not in ("retired", "outdated"):
@@ -341,20 +389,15 @@ def export_zip(reviews_dir):
 # did and the current state of an item, without touching the review files.
 
 
-def _hashes(items):
-    return {i["id"]: content_hash(i) for i in items.values()}
-
-
 def _activity_rows(store, viewer=""):
     """Every review record, newest first, with item context and whether it's about the item's current version.
     Rows about the item's CURRENT version hide other reviewers' blind ``answer``/``correct`` and their
     ``comment``/``suggested_answer`` (``hidden``) when ``viewer`` has not answered that version blind and has not
     peeked at it — otherwise the audit feed would hand out the keys without ever recording a peek."""
-    items = store.items()
-    hashes = _hashes(items)
-    merged = store.merged()
+    index, cached = store.index(), store.reviews()
+    items, hashes, merged = index.items, index.hashes, cached.merged
     rows = []
-    for rec in reversed(load_records(store.reviews_dir)):  # later records first, breaking equal-second ties
+    for rec in reversed(cached.records):  # later records first, breaking equal-second ties
         it = items.get(rec["item_id"])
         current = rec.get("item_hash") == hashes.get(rec["item_id"])
         row = {"time": rec.get("time", ""), "type": rec["type"], "reviewer": rec["reviewer"],
@@ -378,9 +421,8 @@ def _activity_rows(store, viewer=""):
 
 def _reviewer_rows(store, accounts):
     """Per-reviewer work summary for everyone with an account or a review record (see /api/admin/reviewers)."""
-    records = load_records(store.reviews_dir)
-    items = store.items()
-    hashes, merged = _hashes(items), merge_reviews(records)
+    cached = store.reviews()
+    records, merged, hashes = cached.records, cached.merged, store.index().hashes
     acct = {u["name"]: u for u in accounts.list()} if accounts else {}
     rows = []
     for name in sorted(set(acct) | {r["reviewer"] for r in records}):
@@ -420,17 +462,17 @@ def _item_rows(store, viewer=""):
     """One admin row per item: status summary plus review counts (see /api/admin/items). ``my_answered`` and
     ``peeked`` say whether ``viewer`` (the admin asking) already answered blind or saw the key, so the page knows
     when opening the audit view needs a warning first."""
-    items = store.items()
-    records = load_records(store.reviews_dir)
-    merged = merge_reviews(records)
+    index, cached = store.index(), store.reviews()
+    records, merged = cached.records, cached.merged
     last_activity = {}
     for rec in records:
         key = rec["item_id"]
         if rec.get("time", "") > last_activity.get(key, ""):
             last_activity[key] = rec.get("time", "")
     rows = []
-    for it in items.values():
-        reviews = merged.get((it["id"], content_hash(it)), {})
+    for it in index.items.values():
+        item_hash = index.hashes[it["id"]]
+        reviews = merged.get((it["id"], item_hash), {})
         st = item_status(it, reviews)
         rows.append({"id": it["id"], "task": it["task"], "track": it["track"], "source": source_of(it),
                      "prompt": it["prompt"][:140], "status": st["status"], "verdicts": st["verdicts"],
@@ -438,7 +480,7 @@ def _item_rows(store, viewer=""):
                      "comments_count": sum(1 for r in reviews.values() if r.get("comment")),
                      "last_activity": last_activity.get(it["id"]),
                      "my_answered": "blind_answer" in reviews.get(viewer, {}),
-                     "peeked": bool(viewer) and store._peeked(viewer, it["id"], content_hash(it))})
+                     "peeked": bool(viewer) and store._peeked(viewer, it["id"], item_hash)})
     rows.sort(key=lambda r: r["last_activity"] or "", reverse=True)  # stable; disputed stays on top below
     rows.sort(key=lambda r: r["status"] != "disputed")
     return rows
@@ -468,12 +510,12 @@ def _me_stats(store, accounts, reviewer):
 def _item_detail(store, item_id, peeker, audit):
     """The admin audit view of one item: blind view, key view, every reviewer's review, and old-version history.
     Looking at this page counts as a "peek": recorded, audited, and the peeker's blind answer is later refused."""
-    item = store.items().get(item_id)
+    index, cached = store.index(), store.reviews()
+    item = index.items.get(item_id)
     if item is None:
         return None
-    records = load_records(store.reviews_dir)
-    item_hash = content_hash(item)
-    reviews = merge_reviews(records).get((item_id, item_hash), {})
+    records, item_hash = cached.records, index.hashes[item_id]
+    reviews = cached.merged.get((item_id, item_hash), {})
     authors = authors_of(item)
     peeked = False
     if peeker and store.peeks:

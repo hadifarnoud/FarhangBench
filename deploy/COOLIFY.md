@@ -48,7 +48,7 @@ lock on one volume; never scale the service above 1.
 
 Everything the server writes lives in the `farhang-state` named volume at `/var/lib/farhang`:
 `accounts.json` (reviewer accounts, password hashes only), `sessions.json`, `audit.jsonl`,
-`peeks.json` and `validation/<reviewer>.jsonl`. Back up the whole volume, not only the reviews.
+`peeks.json`, `revisions.jsonl` (every item version the server has seen) and `validation/<reviewer>.jsonl`. Back up the whole volume, not only the reviews. The service's logs show one line per request (no query strings, bodies or cookies).
 
 Getting reviews back into git:
 

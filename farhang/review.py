@@ -27,10 +27,12 @@ reviewed too, as an audit.
 import base64
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import mimetypes
 import random
+import secrets
 import sys
 import threading
 import time
@@ -175,6 +177,7 @@ class _LoginAttempts:
 
 _lock = threading.Lock()
 _BLIND_KEYS = ("id", "track", "task", "format", "lang", "context", "prompt", "options", "labels", "images")
+_VERSION_KEY = secrets.token_bytes(32)  # per process, see item_version
 _PREVIEW_CHARS = 160  # of the prompt, in the queue listing
 _GZIP_MIN_BYTES = 1024
 _GZIP_TYPES = ("application/json", "text/")
@@ -207,6 +210,12 @@ def option_order(reviewer, item_id, item_hash, count):
     seed = hashlib.sha256(f"{reviewer}|{item_id}|{item_hash}".encode("utf-8")).digest()
     random.Random(seed).shuffle(order)
     return order
+
+
+def item_version(item_id, item_hash):
+    """What a page echoes with a blind answer to name the item version it showed. The content hash itself would
+    let a reviewer test guesses at the key, so it is keyed; after a restart, open panes reload once."""
+    return hmac.new(_VERSION_KEY, f"{item_id}|{item_hash}".encode("utf-8"), "sha256").hexdigest()[:16]
 
 
 def as_shown(item, item_hash, reviewer):
@@ -322,9 +331,8 @@ class ReviewStore:
             append_record(self.reviews_dir, record)
             self._reviews = None
 
-    def shown_answer(self, reviewer, item_id, item_hash, answer):
+    def shown_answer(self, index, reviewer, item_id, item_hash, answer):
         """Where ``reviewer`` saw the stored MCQ option ``answer`` of one version of an item, or None."""
-        index = self.index()
         current = index.hashes.get(item_id) == item_hash
         item = index.items[item_id] if current else self.revisions.item(item_id, item_hash)
         if not item or item["format"] != "mcq":
@@ -378,7 +386,7 @@ class ReviewStore:
             return None
         item_hash = index.hashes[item_id]
         shown, order = as_shown(item, item_hash, reviewer)
-        view = dict(blind_view(shown), version=item_hash)
+        view = dict(blind_view(shown), version=item_version(item_id, item_hash))
         mine = self.reviews().merged.get((item_id, item_hash), {}).get(reviewer, {})
         if "blind_answer" in mine:
             answer = mine["blind_answer"]
@@ -392,8 +400,8 @@ class ReviewStore:
         return (self.item(reviewer, item_id) or {}).get("key")
 
     def record_blind(self, reviewer, item_id, answer, version=None):
-        """Record the first blind answer. For MCQ, ``answer`` is the position in the order ``item`` showed, stored as
-        the position in the data file; ``version`` is the one ``item`` returned."""
+        """Record the first blind answer to the version of the item that ``item`` returned ``version`` for. For MCQ,
+        ``answer`` is the position in the order it showed, stored as the position in the data file."""
         with _lock:
             index = self.index()
             item = index.items.get(item_id)
@@ -405,10 +413,9 @@ class ReviewStore:
                 if self._peeked(reviewer, item_id, h):
                     raise PermissionError("you have seen this item's key in the admin view, "
                                           "so your blind answer would not be blind")
-                mcq_pick = item["format"] == "mcq" and answer is not None
-                if version != h and (version is not None or mcq_pick):
+                if version != item_version(item_id, h):
                     raise StaleItem("this item changed or the page is out of date; reload and answer again")
-                if mcq_pick:
+                if item["format"] == "mcq" and answer is not None:
                     order = option_order(reviewer, item_id, h, len(item["options"]))
                     if not 0 <= int(answer) < len(order):
                         raise ValueError("no such option")
@@ -521,7 +528,7 @@ def _activity_rows(store, viewer=""):
             if reveal:
                 row.update(answer=rec.get("answer"), correct=rec.get("correct"))
                 if rec["reviewer"] == viewer:
-                    row["answer_shown"] = store.shown_answer(viewer, rec["item_id"], rec["item_hash"],
+                    row["answer_shown"] = store.shown_answer(index, viewer, rec["item_id"], rec["item_hash"],
                                                              rec.get("answer"))
         elif reveal:
             row.update(verdict=rec.get("verdict"), flags=rec.get("flags", []), comment=rec.get("comment", ""),
@@ -619,11 +626,11 @@ def _me_stats(store, accounts, reviewer):
                                       "per_day")} | {"queue": queue}
 
 
-def _with_shown_answer(store, viewer, item_id, record, item_hash, field):
+def _with_shown_answer(store, index, viewer, item_id, record, item_hash, field):
     """``record``, plus ``answer_shown`` when it holds the viewer's own MCQ answer."""
     if record["reviewer"] != viewer:
         return record
-    shown = store.shown_answer(viewer, item_id, item_hash, record.get(field))
+    shown = store.shown_answer(index, viewer, item_id, item_hash, record.get(field))
     return record if shown is None else dict(record, answer_shown=shown)
 
 
@@ -668,13 +675,13 @@ def _item_detail(store, item_id, peeker, audit):
                     and "blind_answer" not in cached.merged.get((item_id, row["hash"]), {}).get(peeker, {}):
                 store.peeks.add(peeker, f"{item_id}@{row['hash']}")
     versions = {row["hash"]: row["version"] for row in revisions}
-    history = sorted((dict(_with_shown_answer(store, peeker, item_id, rec, rec.get("item_hash"), "answer"),
+    history = sorted((dict(_with_shown_answer(store, index, peeker, item_id, rec, rec.get("item_hash"), "answer"),
                            outdated=True, version=versions[rec["item_hash"]]) for rec in records
                       if rec["item_id"] == item_id and rec.get("item_hash") != item_hash),
                      key=lambda r: r.get("time", ""), reverse=True)
     return {"item": {**blind_view(item), **key_view(item)},
             "status": item_status(item, reviews),
-            "reviews": [dict(_with_shown_answer(store, peeker, item_id, review, item_hash, "blind_answer"),
+            "reviews": [dict(_with_shown_answer(store, index, peeker, item_id, review, item_hash, "blind_answer"),
                              is_author=name in authors) for name, review in sorted(reviews.items())],
             "history": history, "revisions": revisions, "peeked": peeked}
 

@@ -418,15 +418,23 @@ def http_phase(run, base, ctx, tmp):
 
     def own_order_canonical_storage():
         stored = stored_items(data)
+
+        def key_position(client, item_id):
+            item = stored[item_id][1]
+            return view_of(client, item_id)["options"].index(item["options"][item["answer"]["index"]])
+
+        # The key has to sit somewhere else for each, and for neither where the file has it, or storing the
+        # position shown would pass too.
         item_id = next(i for i in ctx["spare_native"]
-                       if view_of(sara, i)["options"] != view_of(admin, i)["options"])
+                       if len({key_position(sara, i), key_position(admin, i), stored[i][1]["answer"]["index"]}) == 3)
         item = stored[item_id][1]
         right = item["answer"]["index"]
-        orders = {}
+        orders, positions = {}, {}
         for name, client in (("sara", sara), (ADMIN, admin)):
             view = view_of(client, item_id)
             expect(view_of(client, item_id)["options"] == view["options"], "the same order on every visit")
             position = view["options"].index(item["options"][right])
+            positions[name] = position
             status, key, _ = pick(client, item_id, position)
             expect(status == 200, f"{status} {key}")
             expect(key["answer"]["index"] == position == key["review"]["blind_answer"] and key["review"]["blind_correct"],
@@ -443,11 +451,16 @@ def http_phase(run, base, ctx, tmp):
         expect(sara.call("/api/verdict", {"item_id": item_id, "verdict": "correct", "comment": "پیش از ویرایش"})[0] == 200,
                "verdict")
         ctx["edited_item"] = item_id
-        return f"{item_id}: sara saw stored indices {orders['sara']}, admin {orders[ADMIN]}; both stored {right}"
+        return (f"{item_id}: sara picked shown position {positions['sara']}, admin {positions[ADMIN]}; "
+                f"both stored index {right} (orders {orders['sara']} and {orders[ADMIN]})")
 
     def stale_picks_refused():
         item_id = next(i for i in ctx["spare_native"] if i != ctx["edited_item"])
-        for body in ({"answer": 0}, {"answer": 0, "version": "0" * 16}):
+        stored = stored_items(data)
+        other = next(i for i, (_, it) in stored.items() if it["format"] == "judgment")
+        status, reply, _ = sara.call("/api/blind", {"item_id": other, "answer": None})
+        expect(status == 409, f"a page from before this release can't record any format: {status} {reply}")
+        for body in ({"answer": 0}, {"answer": None}, {"answer": 0, "version": "0" * 16}):
             status, reply, _ = sara.call("/api/blind", dict(body, item_id=item_id))
             expect(status == 409 and reply["stale"], f"{body}: {status} {reply}")
         for bad in (-1, 99):

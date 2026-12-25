@@ -165,8 +165,9 @@ class ReviewServerTest(unittest.TestCase):
         self.assertEqual([p["id"] for p in progress["problems"]], [self.item["id"]])  # flagged
 
     def test_editing_an_item_resets_its_reviews(self):
+        version = self.call(f"/api/items/{self.item['id']}?reviewer=a")[1]["version"]
         for who in ("a", "b"):
-            self.call("/api/blind", {"reviewer": who, "item_id": self.item["id"], "answer": None})
+            self.call("/api/blind", {"reviewer": who, "item_id": self.item["id"], "answer": None, "version": version})
             self.call("/api/verdict", {"reviewer": who, "item_id": self.item["id"], "verdict": "correct"})
         self.assertEqual(statuses([self.item], self.reviews)[self.item["id"]]["status"], "validated")
         edited = dict(self.item, prompt=self.item["prompt"] + " ")

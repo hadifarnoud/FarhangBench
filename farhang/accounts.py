@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .auth import Users, env_users, hash_password, verify_password
-from .validation import reviewer_slug
+from .validation import append_row, read_rows, reviewer_slug
 
 ROLES = ("reviewer", "admin")
 MIN_PASSWORD = 10
@@ -58,19 +58,14 @@ class AuditLog:
         with self._lock:
             if self.path:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                append_row(self.path, row)
             else:
                 self._memory.append(row)
 
     def query(self, limit=50, offset=0, actor=None, action=None):
         """``{total, rows}``, newest first, optionally filtered by actor or action."""
         with self._lock:
-            if self.path and self.path.is_file():
-                rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").split("\n")
-                        if line.strip()]  # not splitlines(): names may hold U+2028
-            else:
-                rows = list(self._memory)
+            rows = read_rows(self.path) if self.path and self.path.is_file() else list(self._memory)
         rows = [r for r in rows if (not actor or r.get("actor") == actor) and (not action or r.get("action") == action)]
         rows.reverse()
         return {"total": len(rows), "rows": rows[offset:offset + limit]}

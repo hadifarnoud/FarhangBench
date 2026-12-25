@@ -52,7 +52,7 @@ from .runner import gold_summary
 from .taxonomy import NATIVE_SOURCE, TASKS, TRACKS
 from .weights import SOURCES_PATH, review_required_sources
 from .validation import (FLAGS, REVIEWS_DIR, VERDICTS, append_record, authors_of, blind_correct, content_hash,
-                         item_status, load_records, merge_reviews, reviewer_slug)
+                         item_status, load_records, merge_reviews, reviewer_slug, truly_blind)
 
 _SECURITY_HEADERS = [
     ("X-Content-Type-Options", "nosniff"),
@@ -103,6 +103,12 @@ class Peeks:
         with self._lock:
             return key in self._peeks.get(name, ())
 
+    def has_other(self, name, item_id, item_hash):
+        """Whether they looked at the key of another version of the item."""
+        with self._lock:
+            return any(key.startswith(f"{item_id}@") and key != f"{item_id}@{item_hash}"
+                       for key in self._peeks.get(name, ()))
+
     def add(self, name, key):
         """Record the peek; returns False if it was already recorded."""
         with self._lock:
@@ -151,23 +157,25 @@ class _LoginAttempts:
             return 0
         return int(hits[-limit] + self.WINDOW - now) + 1
 
-    def allowed(self, name, ip):
-        """0 if a login try may go ahead, else how many seconds to wait before trying again."""
+    def start(self, name, ip):
+        """0 if a login try may go ahead, else how many seconds to wait before trying again. The try counts as failed
+        until ``success``: checking a password takes long enough to send many more guesses meanwhile."""
         with self._lock:
             now = time.time()
             self._prune(now)
-            return max(self._remaining_wait(self._by_name_ip[(name, ip)], self.PER_NAME_IP, now),
-                       self._remaining_wait(self._by_ip[ip], self.PER_IP, now),
-                       self._remaining_wait(self._by_name[name], self.PER_NAME, now))
+            counters = (self._by_name_ip[(name, ip)], self._by_ip[ip], self._by_name[name])
+            wait = max(self._remaining_wait(hits, limit, now)
+                       for hits, limit in zip(counters, (self.PER_NAME_IP, self.PER_IP, self.PER_NAME)))
+            if not wait:
+                for hits in counters:
+                    hits.append(now)
+            return wait
 
-    def failure(self, name, ip):
-        """Note a failed try; True when a ``login_failed`` audit row should be written for it (throttled)."""
+    def failure(self, name):
+        """After a failed try: True when a ``login_failed`` audit row should be written for it (throttled)."""
         with self._lock:
             now = time.time()
             self._prune(now)
-            self._by_name_ip[(name, ip)].append(now)
-            self._by_ip[ip].append(now)
-            self._by_name[name].append(now)
             if now - self._audited.get(name, 0) >= self.AUDIT_AFTER:
                 self._audited[name] = now
                 return True
@@ -175,12 +183,17 @@ class _LoginAttempts:
 
     def success(self, name, ip=""):
         with self._lock:
-            # The per-name count stays: a real user's login must not reset a password sprayer's count.
             self._by_name_ip.pop((name, ip), None)
+            # Only this try leaves the wider counts: a real user's login must not reset a password sprayer's.
+            for hits in (self._by_ip.get(ip), self._by_name.get(name)):
+                if hits:
+                    hits.pop()
 
 _lock = threading.Lock()
 _BLIND_KEYS = ("id", "track", "task", "format", "lang", "context", "prompt", "options", "labels", "images")
 _VERSION_KEY = secrets.token_bytes(32)  # per process, see item_version
+_MAX_BODY = 64 * 1024  # bytes in a request; the longest real one is a verdict with a comment
+_READ_TIMEOUT, _SEND_TIMEOUT = 30, 600  # seconds; a slow phone may need minutes to receive the queue
 _PREVIEW_CHARS = 160  # of the prompt, in the queue listing
 _GZIP_MIN_BYTES = 1024
 _MAX_VIEWS = 64  # kept at a time (see _until_changed); names in local mode are free text, so there's no other bound
@@ -199,9 +212,22 @@ def source_of(item):
     return item["metadata"].get("source", NATIVE_SOURCE)
 
 
+@functools.lru_cache(maxsize=1 << 16)
+def shown_id(item_id):
+    """The id the page shows and uses. Native ids stay. Imported ones come from datasets that never meant them to be
+    seen, and some name the answer (``x-ffe_hallu-fake-001``), so they become ``x-<source>-<digest>``. The review
+    files and the audit log keep the real id, and the server accepts either (``ReviewStore.real_id``)."""
+    if not item_id.startswith("x-"):
+        return item_id
+    return f"x-{item_id.split('-')[1]}-{hashlib.sha256(item_id.encode('utf-8')).hexdigest()[:12]}"
+
+
 def blind_view(item):
-    """What a reviewer may see before answering: no key, rubric, reference or notes."""
+    """What a reviewer may see before answering: no key, rubric, reference or notes, and nothing that names them."""
     view = {k: item[k] for k in _BLIND_KEYS if k in item}
+    view["id"] = shown_id(item["id"])
+    if "images" in item:  # an image's source and credit come with the key
+        view["images"] = [{"path": image["path"]} for image in item["images"]]
     view["source"] = source_of(item)
     return view
 
@@ -275,9 +301,9 @@ def request_line(method, path, status, started, user):
 
 def key_view(item):
     """The answer key and everything else, shown after the blind answer."""
-    keys = ("answer", "reference", "rubric", "distractor_types")
+    keys = ("answer", "reference", "rubric", "distractor_types", "images")
     return dict({k: item[k] for k in keys if k in item}, gold=gold_summary(item), metadata=item["metadata"],
-                file=item.get("_source", ""))
+                file=item.get("_source", ""), data_id=item["id"])
 
 
 class StaleItem(Exception):
@@ -290,6 +316,7 @@ class _Index(NamedTuple):
     signature: tuple
     items: dict  # id -> item
     hashes: dict  # id -> content_hash of that item
+    real_ids: dict  # shown_id -> id
     gated: set  # sources that count only once reviewed
     queue: list  # (row, item, hash, who may not validate it) in queue order; the row is what the listing shows of an
     # item nobody has touched
@@ -336,7 +363,7 @@ def _signature(files):
 
 def _queue_row(item, gated):
     row = {k: item[k] for k in ("id", "track", "task", "format", "lang")}
-    row.update(source=source_of(item), status=item_status(item, {})["status"], prompt=preview(item["prompt"]))
+    row.update(id=shown_id(item["id"]), source=source_of(item), status=item_status(item, {})["status"], prompt=preview(item["prompt"]))
     return {**row, "gated": True} if row["source"] in gated else row
 
 
@@ -364,7 +391,7 @@ class ReviewStore:
                 queue = [(_queue_row(it, gated), it, hashes[it["id"]], authors_of(it)) for it in items.values()]
                 queue.sort(key=lambda entry: (entry[0]["source"] != NATIVE_SOURCE,
                                               order.get(entry[0]["task"], len(order)), entry[0]["id"]))
-                self._index = _Index(signature, items, hashes, gated, queue)
+                self._index = _Index(signature, items, hashes, {shown_id(i): i for i in items}, gated, queue)
             return self._index
 
     def reviews(self):
@@ -375,6 +402,10 @@ class ReviewStore:
                 records = load_records(self.reviews_dir)
                 self._reviews = _Reviews(signature, records, dict(merge_reviews(records)))
             return self._reviews
+
+    def real_id(self, item_id):
+        """The id in the data files, given that or what ``shown_id`` made of it."""
+        return self.index().real_ids.get(item_id, item_id)
 
     def _append(self, record):
         with self._reviews_lock:  # so no reader sees half a line
@@ -392,6 +423,11 @@ class ReviewStore:
 
     def _peeked(self, reviewer, item_id, item_hash):
         return bool(self.peeks) and self.peeks.has(reviewer, f"{item_id}@{item_hash}")
+
+    def _has_seen(self, viewer, item_id, item_hash):
+        """Whether ``viewer`` may see what others said about this version: they answered it, or peeked on record."""
+        mine = self.reviews().merged.get((item_id, item_hash), {}).get(viewer, {})
+        return "blind_answer" in mine or bool(viewer) and self._peeked(viewer, item_id, item_hash)
 
     @_until_changed
     def listing(self, reviewer):
@@ -426,7 +462,7 @@ class ReviewStore:
         """One item as this reviewer may see it: the blind view, plus ``key`` once they have answered blind.
         MCQ options, the key and the reviewer's answer are all in this reviewer's order (``option_order``).
         ``version`` goes back with the blind answer. None if there is no such item."""
-        index = self.index()
+        index, item_id = self.index(), self.real_id(item_id)
         item = index.items.get(item_id)
         if item is None:
             return None
@@ -448,8 +484,10 @@ class ReviewStore:
     def record_blind(self, reviewer, item_id, answer, version=None):
         """Record the first blind answer to the version of the item that ``item`` returned ``version`` for. For MCQ,
         ``answer`` is the position in the order it showed, stored as the position in the data file."""
+        if not isinstance(answer, (str, int, type(None))):
+            raise ValueError("an answer is text, a position or null")
         with _lock:
-            index = self.index()
+            index, item_id = self.index(), self.real_id(item_id)
             item = index.items.get(item_id)
             if item is None:
                 raise KeyError(item_id)
@@ -466,8 +504,10 @@ class ReviewStore:
                     if not 0 <= int(answer) < len(order):
                         raise ValueError("no such option")
                     answer = order[int(answer)]
+                repeat = bool(self.peeks) and self.peeks.has_other(reviewer, item_id, h)
                 self._append({"type": "blind", "reviewer": reviewer, "item_id": item_id, "item_hash": h,
-                              "answer": answer, "correct": blind_correct(item, answer)})
+                              "answer": answer, "correct": blind_correct(item, answer),
+                              **({"repeat": True} if repeat else {})})  # see merge_reviews
         return self.reveal(reviewer, item_id)
 
     def record_verdict(self, reviewer, item_id, verdict, flags=(), comment="", suggested_answer=""):
@@ -477,6 +517,7 @@ class ReviewStore:
         if unknown:
             raise ValueError(f"unknown flags: {', '.join(sorted(unknown))}")
         with _lock:
+            item_id = self.real_id(item_id)
             if self.reveal(reviewer, item_id) is None:
                 raise PermissionError("answer the item blind before judging its key")
             self._append({"type": "verdict", "reviewer": reviewer, "item_id": item_id,
@@ -485,10 +526,10 @@ class ReviewStore:
         return self.reveal(reviewer, item_id)
 
     @_until_changed
-    def progress(self, admin=False):
+    def progress(self, admin=False, viewer=""):
         """Status counts by track and task for native items, by source for the rest, plus open problems.
-        Reviewer ``comments`` (with comments and suggested answers) only go to admins — other reviewers
-        would see colleagues' work on items they may not have answered blind yet."""
+        Reviewer ``comments`` (with verdicts and suggested answers) give the key away, so they only go to admins, and
+        only for items that ``viewer`` has answered or peeked at; the others are marked ``hidden``."""
         index, merged = self.index(), self.reviews().merged
         rows = defaultdict(Counter)
         accuracy = defaultdict(list)
@@ -504,12 +545,14 @@ class ReviewStore:
             for r in reviews.values():
                 if r.get("verdict"):
                     reviewers[r["reviewer"]] += 1
-                if r.get("blind_correct") is not None:
+                if truly_blind(r):
                     accuracy[group].append(r["blind_correct"])
             if st["status"] == "disputed" or (st["flags"] and st["status"] not in ("retired", "outdated")):
-                problem = {"id": it["id"], "task": it["task"], "source": source_of(it), "status": st["status"],
+                problem = {"id": shown_id(it["id"]), "task": it["task"], "source": source_of(it), "status": st["status"],
                            "flags": st["flags"], "prompt": it["prompt"][:160]}
-                if admin:
+                if admin and not self._has_seen(viewer, it["id"], index.hashes[it["id"]]):
+                    problem["hidden"] = True
+                elif admin:
                     problem["comments"] = [{"reviewer": r["reviewer"], "verdict": r.get("verdict"),
                                             "comment": r.get("comment", ""),
                                             "suggested_answer": r.get("suggested_answer", "")}
@@ -558,17 +601,16 @@ def _activity_rows(store, viewer=""):
     ``comment``/``suggested_answer`` (``hidden``) when ``viewer`` has not answered that version blind and has not
     peeked at it — otherwise the audit feed would hand out the keys without ever recording a peek."""
     index, cached = store.index(), store.reviews()
-    items, hashes, merged = index.items, index.hashes, cached.merged
+    items, hashes = index.items, index.hashes
     rows = []
     for rec in reversed(cached.records):  # later records first, breaking equal-second ties
         it = items.get(rec["item_id"])
         current = rec.get("item_hash") == hashes.get(rec["item_id"])
         row = {"time": rec.get("time", ""), "type": rec["type"], "reviewer": rec["reviewer"],
-               "item_id": rec["item_id"], "task": it["task"] if it else None,
+               "item_id": shown_id(rec["item_id"]), "task": it["task"] if it else None,
                "source": source_of(it) if it else None, "prompt": it["prompt"][:140] if it else "",
                "current": current}
-        reveal = not current or "blind_answer" in merged.get((rec["item_id"], rec["item_hash"]), {}).get(viewer, {}) \
-            or (viewer and store._peeked(viewer, rec["item_id"], rec["item_hash"]))
+        reveal = not current or store._has_seen(viewer, rec["item_id"], rec["item_hash"])
         if not reveal:
             row["hidden"] = True
         if rec["type"] == "blind":
@@ -594,7 +636,8 @@ def _reviewer_rows(store, accounts):
     for name in sorted(set(acct) | {r["reviewer"] for r in records}):
         recs = [r for r in records if r["reviewer"] == name]
         blinds = [r for r in recs if r["type"] == "blind"]
-        scored = [r["correct"] for r in blinds if r.get("correct") is not None]
+        scored = [reviews[name]["blind_correct"] for reviews in merged.values()
+                  if name in reviews and truly_blind(reviews[name])]
         counts = {"correct": 0, "wrong": 0, "unsure": 0}
         flags_raised, agreement_num, agreement_den = 0, 0, 0
         per_day = Counter(r.get("time", "")[:10] for r in recs)
@@ -641,7 +684,7 @@ def _item_rows(store, viewer=""):
         item_hash = index.hashes[it["id"]]
         reviews = merged.get((it["id"], item_hash), {})
         st = item_status(it, reviews)
-        rows.append({"id": it["id"], "task": it["task"], "track": it["track"], "source": source_of(it),
+        rows.append({"id": shown_id(it["id"]), "task": it["task"], "track": it["track"], "source": source_of(it),
                      "prompt": it["prompt"][:140], "status": st["status"], "verdicts": st["verdicts"],
                      "agree": st["agree"], "flags": st["flags"], "reviewers": st["reviewers"],
                      "comments_count": sum(1 for r in reviews.values() if r.get("comment")),
@@ -708,7 +751,7 @@ def _revision_rows(store, item_id, current_hash, records, merged):
 def _item_detail(store, item_id, peeker, audit):
     """The admin audit view of one item: blind view, key view, every reviewer's review, and old-version history.
     Looking at this page counts as a "peek": recorded, audited, and the peeker's blind answer is later refused."""
-    index, cached = store.index(), store.reviews()
+    index, cached, item_id = store.index(), store.reviews(), store.real_id(item_id)
     item = index.items.get(item_id)
     if item is None:
         return None
@@ -755,6 +798,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
 
     class Handler(BaseHTTPRequestHandler):
         _started, _log_user, command = None, "-", None  # an over-long request line is answered before parsing
+        timeout = _READ_TIMEOUT  # a client that stops sending gives its thread back
 
         def log_message(self, *args):
             pass  # the base class prints the whole request line, query string included; log_request replaces it
@@ -800,16 +844,21 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 name = reviewer_slug(base64.b64decode(header[6:]).decode("utf-8").split(":", 1)[0])
             except (ValueError, UnicodeDecodeError):
                 pass
-            wait = attempts.allowed(name, self._client_ip())
+            wait = attempts.start(name, self._client_ip())
             if wait:
                 raise _LoginBlocked(wait)
             user = accounts.authenticate(header)
             if not user:
-                if attempts.failure(name, self._client_ip()):
-                    audit.record(name, "login_failed", name)
+                self._sign_in_failed(name)
                 return None
             attempts.success(name, self._client_ip())
             return user
+
+        def _sign_in_failed(self, name):
+            # A name nobody has may be a password typed into the wrong box, so it is not written down.
+            known = name in {u["name"] for u in accounts.list()}
+            if attempts.failure(name):
+                audit.record(name if known else "(unknown)", "login_failed", name if known else "(unknown)")
 
         def _resolve_user(self):
             """``_find_user``, noting the name for the request log."""
@@ -886,6 +935,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             for header, value in [*_SECURITY_HEADERS, *extra]:
                 self.send_header(header, value)
             self.end_headers()
+            self.connection.settimeout(_SEND_TIMEOUT)
             self.wfile.write(data)
 
         def _json(self, code, obj, extra=()):
@@ -913,13 +963,12 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 return self._json(400, {"error": "this server has no accounts; sign-in isn't used"})
             name = reviewer_slug(str(body.get("name", "")))
             ip = self._client_ip()
-            wait = attempts.allowed(name, ip)
+            wait = attempts.start(name, ip)
             if wait:
                 return self._rate_limited(wait)
             user = accounts.verify_credentials(name, str(body.get("password", ""))) if name else None
             if not user:
-                if attempts.failure(name, ip):
-                    audit.record(name, "login_failed", name)
+                self._sign_in_failed(name)
                 return self._json(401, {"error": "wrong name or password"})
             attempts.success(name, ip)
             self._log_user = name
@@ -954,7 +1003,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                         and (not qs.get("type") or r["type"] == qs["type"])
                         and (not qs.get("verdict") or r.get("verdict") == qs["verdict"])
                         and (not qs.get("flagged") or r.get("flags"))
-                        and (not qs.get("item") or r["item_id"] == qs["item"])
+                        and (not qs.get("item") or r["item_id"] == shown_id(store.real_id(qs["item"])))
                         and (not qs.get("since") or r["time"] >= qs["since"])
                         and (not qs.get("until") or r["time"] <= qs["until"])]
                 return self._json(200, {"total": len(rows), "rows": rows[offset:offset + limit]})
@@ -977,7 +1026,8 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                         and (not qs.get("flag") or qs["flag"] in r["flags"])
                         and (not qs.get("reviewer") or qs["reviewer"] in r["reviewers"])
                         and (not qs.get("has_comments") or r["comments_count"] > 0)
-                        and (not q or q in r["id"].lower() or q in r["prompt"].lower())]
+                        and (not q or q in r["id"].lower() or q in r["prompt"].lower()
+                             or r["id"] == shown_id(store.real_id(qs["q"])))]
                 return self._json(200, {"total": len(rows), "rows": rows[offset:offset + limit]})
             if url.path.startswith("/api/admin/items/"):
                 peeker = user.get("name") or reviewer_slug(qs.get("reviewer", ""))
@@ -1030,6 +1080,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             if url.path == "/api/export":
                 if not self._admin_ok(user):
                     return self._json(403, {"error": "admins only"})
+                audit.record(reviewer, "export", detail="all reviews")  # it holds every answer and comment
                 data = export_zip(store.reviews_dir)
                 return self._send(200, data, "application/zip",
                                   extra=[("Content-Disposition", 'attachment; filename="farhangbench-reviews.zip"')])
@@ -1046,7 +1097,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 key = store.reveal(reviewer, qs.get("id", ""))
                 return self._json(200, key) if key else self._json(403, {"error": "answer the item blind first"})
             if url.path == "/api/progress":
-                return self._json(200, store.progress(admin=self._admin_ok(user)))
+                return self._json(200, store.progress(admin=self._admin_ok(user), viewer=reviewer))
             if url.path.startswith("/data/images/"):
                 file = (ROOT / url.path.lstrip("/")).resolve()
                 if (ROOT / "data" / "images").resolve() in file.parents and file.is_file():
@@ -1063,8 +1114,13 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 return self._json(415, {"error": "send JSON"})
             url = urlparse(self.path)
             try:
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
+                length = int(self.headers.get("Content-Length", 0))
+                if length > _MAX_BODY:
+                    return self._json(413, {"error": "the request is too large"})
+                if length < 0:
+                    raise ValueError(length)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (ValueError, RecursionError):
                 return self._json(400, {"error": "bad request: the body must be JSON"})
             if url.path == "/api/login":
                 return self._login(body if isinstance(body, dict) else {})
@@ -1129,7 +1185,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
                 return self._json(400, {"error": str(exc)})
             except PermissionError as exc:
                 return self._json(403, {"error": str(exc)})
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:  # a field of the wrong type
                 return self._json(400, {"error": f"bad request: {exc}"})
 
     return Handler

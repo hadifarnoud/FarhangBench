@@ -31,6 +31,7 @@ import hashlib
 import json
 import math
 import re
+import sys
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -89,31 +90,71 @@ def append_record(reviews_dir, record):
     reviews_dir = Path(reviews_dir)
     reviews_dir.mkdir(parents=True, exist_ok=True)
     record = dict(record, time=record.get("time") or _now())
-    with open(reviews_dir / f"{record['reviewer']}.jsonl", "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    append_row(reviews_dir / f"{record['reviewer']}.jsonl", record)
     return record
 
 
+def append_row(path, row):
+    """Add one JSON line, on a line of its own even when a crash cut the last one off."""
+    line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+    with open(path, "a+b") as fh:
+        if fh.seek(0, 2):
+            fh.seek(-1, 2)
+            line = line if fh.read(1) == b"\n" else b"\n" + line
+        fh.write(line)
+
+
+def read_rows(path, whole=lambda row: True):
+    """The JSON objects in a file of one per line. A damaged one (a crash, a full disk, a merge conflict), or one that
+    isn't ``whole``, is skipped with a warning, so it can't take the others down with it."""
+    rows = []
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8", errors="replace").split("\n"), 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
+        if isinstance(row, dict) and whole(row):
+            rows.append(row)
+        else:
+            print(f"warning: skipped a damaged line: {path}:{number}", file=sys.stderr, flush=True)
+    return rows
+
+
+def _whole_record(row):
+    return all(isinstance(row.get(k), str) for k in ("type", "reviewer", "item_id", "item_hash", "time")) \
+        and (row["type"] != "verdict" or row.get("verdict") in VERDICTS)
+
+
 def load_records(reviews_dir=REVIEWS_DIR):
-    out = []
-    for file in sorted(Path(reviews_dir).glob("*.jsonl")) if Path(reviews_dir).is_dir() else []:
-        with open(file, encoding="utf-8") as fh:
-            out.extend(json.loads(line) for line in fh if line.strip())
-    return out
+    return [row for file in sorted(Path(reviews_dir).glob("*.jsonl")) for row in read_rows(file, _whole_record)]
 
 
 def merge_reviews(records):
-    """{(item_id, item_hash): {reviewer: review}}, where a review joins the first blind answer and the latest verdict."""
-    merged = defaultdict(dict)
+    """{(item_id, item_hash): {reviewer: review}}, where a review joins the first blind answer and the latest verdict.
+
+    An answer is a ``repeat`` when its reviewer had already seen a key of the item: they answered an earlier version,
+    or an admin peeked at one. It is kept, but says nothing about how people do without the key.
+    """
+    merged, first_answered = defaultdict(dict), {}
     for rec in sorted(records, key=lambda r: r.get("time", "")):
         key = (rec["item_id"], rec["item_hash"])
         review = merged[key].setdefault(rec["reviewer"], {"reviewer": rec["reviewer"]})
         if rec["type"] == "blind" and "blind_answer" not in review:
             review.update(blind_answer=rec.get("answer"), blind_correct=rec.get("correct"), blind_time=rec["time"])
+            if first_answered.setdefault((rec["reviewer"], rec["item_id"]), rec["item_hash"]) != rec["item_hash"] \
+                    or rec.get("repeat"):
+                review["repeat"] = True
         elif rec["type"] == "verdict":
             review.update(verdict=rec["verdict"], flags=rec.get("flags", []), comment=rec.get("comment", ""),
                           suggested_answer=rec.get("suggested_answer", ""), verdict_time=rec["time"])
     return merged
+
+
+def truly_blind(review):
+    """Whether a review's blind answer can be scored as a person's who hadn't seen the key."""
+    return review.get("blind_correct") is not None and not review.get("repeat")
 
 
 def authors_of(item):
@@ -138,7 +179,7 @@ def item_status(item, reviews):
     names, reviews = sorted(reviews), list(reviews.values())
     verdicts = [r["verdict"] for r in reviews if r.get("verdict")]
     agree = verdicts.count("correct")
-    blind = [r["blind_correct"] for r in reviews if r.get("blind_correct") is not None]
+    blind = [r["blind_correct"] for r in reviews if truly_blind(r)]
     outdated = sum("outdated" in r.get("flags", []) for r in reviews if r.get("verdict"))
     if item.get("metadata", {}).get("status") == "retired":
         status = "retired"

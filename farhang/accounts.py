@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .auth import Users, env_users, hash_password, verify_password
-from .validation import reviewer_slug
+from .validation import append_row, read_rows, reviewer_slug
 
 ROLES = ("reviewer", "admin")
 MIN_PASSWORD = 10
@@ -58,19 +58,14 @@ class AuditLog:
         with self._lock:
             if self.path:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+                append_row(self.path, row)
             else:
                 self._memory.append(row)
 
     def query(self, limit=50, offset=0, actor=None, action=None):
         """``{total, rows}``, newest first, optionally filtered by actor or action."""
         with self._lock:
-            if self.path and self.path.is_file():
-                rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").split("\n")
-                        if line.strip()]  # not splitlines(): names may hold U+2028
-            else:
-                rows = list(self._memory)
+            rows = read_rows(self.path) if self.path and self.path.is_file() else list(self._memory)
         rows = [r for r in rows if (not actor or r.get("actor") == actor) and (not action or r.get("action") == action)]
         rows.reverse()
         return {"total": len(rows), "rows": rows[offset:offset + limit]}
@@ -178,8 +173,15 @@ class Accounts:
         user = self._read().get(name)
         return bool(user) and verify_password(password, user["hash"])
 
+    def remembered(self, authorization):
+        """The account info for Basic credentials that were checked before and are still valid, else None."""
+        name, encoded = self._verified.get(hashlib.sha256((authorization or "").encode("utf-8")).hexdigest(), (None, None))
+        found = self._lookup(name) if name else None
+        return found[1] if found and found[0] == encoded else None
+
     def authenticate(self, authorization):
-        """{'name', 'role', 'must_change', 'managed', ...} for valid Basic credentials, else None."""
+        """{'name', 'role', 'must_change', 'managed', ...} for valid Basic credentials, else None. Slow on purpose, so
+        ask ``remembered`` first."""
         import base64
         if not authorization or not authorization.startswith("Basic "):
             return None
@@ -190,14 +192,10 @@ class Accounts:
         name = reviewer_slug(name)
         found = self._lookup(name)
         encoded = found[0] if found else _DUMMY_HASH  # unknown names get the dummy, keeping the timing even
-        token = hashlib.sha256(authorization.encode("utf-8")).hexdigest()
-        # PBKDF2 is slow on purpose; skip it for credentials already checked against the same stored hash.
-        if found and self._verified.get(token) == (name, encoded):
-            return found[1]
         if verify_password(password, encoded) and found:
             if len(self._verified) > 1000:  # many distinct headers can decode to one valid login
                 self._verified.clear()
-            self._verified[token] = (name, encoded)
+            self._verified[hashlib.sha256(authorization.encode("utf-8")).hexdigest()] = (name, encoded)
             return found[1]
         return None
 

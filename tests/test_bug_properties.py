@@ -14,11 +14,13 @@ import json
 import random
 import re
 import shutil
+import socket
 import tempfile
 import threading
 import unittest
 import urllib.error
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
@@ -33,7 +35,7 @@ from farhang.report import headline, split
 from farhang.revisions import Revisions
 from farhang.runner import run_item
 from farhang.scoring import extract_choice, score_item
-from farhang.validation import FLAGS, VERDICTS, content_hash, item_status
+from farhang.validation import FLAGS, VERDICTS, content_hash, item_status, merge_reviews
 from farhang.weights import Weights
 
 WORDS = "باران دریا کوه درخت سنگ آسمان خورشید ستاره پرنده رود دشت جنگل ابر برگ خاک آتش سایه چراغ پنجره دیوار".split()
@@ -471,13 +473,92 @@ class StoreProperties(TempDirCase):
         self.assertEqual(review._activity_rows(store, "boss"), before)
         self.assertEqual(sum("hidden" in r for r in before), len(unseen))
 
-    @prop("5604d7b")
-    def test_only_admins_get_reviewers_comments_with_the_progress(self, rng):
+    @prop("5604d7b", "#15")
+    def test_the_progress_shows_comments_to_admins_who_have_seen_the_item(self, rng):
         store, items = self.store(rng)
+        rows = self.say(rng, self.history(rng, items))
+        self.save(store, rows)
+        self.assertNotIn("secret-", json.dumps(store.progress(admin=False, viewer="ali")))
+        current = {i["id"]: content_hash(i) for i in items}
+        peeked = rng.choice(items)["id"]
+        store.peeks.add("boss", f"{peeked}@{current[peeked]}")
+        for problem in store.progress(admin=True, viewer="boss")["problems"]:
+            self.assertEqual("comments" in problem, problem["id"] == peeked)
+            self.assertEqual("secret-" in json.dumps(problem), problem["id"] == peeked and any(
+                r["type"] == "verdict" and (r["item_id"], r["item_hash"]) == (peeked, current[peeked]) for r in rows))
+
+    @prop("#15", n=20)
+    def test_nothing_shown_before_the_answer_hints_at_it(self, rng):
+        """Imported ids can name the answer (x-ffe_hallu-fake-001), and so can their order and an image's source."""
+        folder, items = self.fresh_dir(), []
+        for number in range(24):
+            kind = "fake" if number < 12 else "real"
+            items.append(dict(make_item(rng, number, source="quiz"), id=f"x-quiz-{kind}-{number:03d}", images=[
+                {"path": "data/images/met/1.jpg", "license": "CC0", "source_url": f"https://museum/{kind}", "credit": kind}]))
+        write_jsonl(folder / "data" / "derived" / "items.jsonl", items)
+        store = review.ReviewStore(folder / "data", folder / "validation", peeks=review.Peeks())
         self.save(store, self.say(rng, self.history(rng, items)))
-        self.assertNotIn("secret-", json.dumps(store.progress(admin=False)))
-        problems = store.progress(admin=True)["problems"]
-        self.assertTrue(all("comments" in p for p in problems))
+        shown = [row["id"] for row in store.listing("boss")]
+        everything = [store.listing("boss"), store.progress(True, "boss"), review._item_rows(store, "boss"),
+                      review._activity_rows(store, "boss"), [store.item("boss", i) for i in shown]]
+        self.assertIsNone(re.search("fake|real|museum", json.dumps(everything)))
+        kinds = [store.real_id(i).split("-")[2] for i in shown]
+        self.assertNotIn(kinds, (sorted(kinds), sorted(kinds, reverse=True)))
+        # The shown id works everywhere, the files keep the real one, and the source appears with the key.
+        pick = rng.choice(shown)
+        key = store.record_blind("boss", pick, None, store.item("boss", pick)["version"])
+        saved, = [r for r in store.reviews().records if r["reviewer"] == "boss"]
+        self.assertEqual(saved["item_id"], store.real_id(pick))
+        self.assertIn("museum", key["images"][0]["source_url"])
+
+    @prop("#15", n=100)
+    def test_only_a_first_look_counts_as_a_human_answer(self, rng):
+        """Whoever answered an earlier version has seen a key, so a new answer after an edit is not blind."""
+        item = make_item(rng, 1, "mcq")
+        now, first, records = content_hash(item), {}, []
+        for second in range(rng.randint(1, 12)):
+            record = {"type": "blind", "reviewer": rng.choice(["ali", "sara", "reza"]), "item_id": item["id"],
+                      "item_hash": rng.choice([now, "0ld"]), "answer": 0, "correct": rng.random() < .5,
+                      "time": f"2026-01-01T00:00:{second:02d}Z"}
+            records.append(record)
+            first.setdefault(record["reviewer"], record)
+        blind = [r["correct"] for r in first.values() if r["item_hash"] == now]
+        reviews = merge_reviews(records).get((item["id"], now), {})
+        self.assertEqual(item_status(item, reviews)["human_accuracy"], sum(blind) / len(blind) if blind else None)
+
+    @prop("#15", n=10)
+    def test_a_peek_at_an_older_version_spoils_the_next_answer(self, rng):
+        store, items = self.store(rng, fmt="mcq")
+        item = rng.choice(items)
+        store.peeks.add("boss", f"{item['id']}@{content_hash(item)}")
+        write_jsonl(store.data_dir / "seed" / "items.jsonl", [dict(item, prompt="ویرایش")])
+        for who in ("boss", "ali"):
+            store.record_blind(who, item["id"], 0, store.item(who, item["id"])["version"])
+        blind = sum(r["blind_answers"] for r in store.progress()["rows"])
+        self.assertEqual(blind, 1)  # ali's
+
+    @prop("#15")
+    def test_a_damaged_line_costs_only_itself(self, rng):
+        junk = ["<<<<<<< HEAD", "{", "5", "[]", "null", '{"type": "blind"}', '{"type": "verdict", "reviewer": "ali", '
+                '"item_id": "x", "item_hash": "y", "time": "z", "verdict": "maybe"}', "\x00\x00"]
+        store, items = self.store(rng)
+        rows = self.say(rng, [dict(r, reviewer="ali") for r in self.history(rng, items)])
+        lines = [json.dumps(r, ensure_ascii=False) for r in rows]
+        for _ in range(rng.randint(1, 4)):
+            lines.insert(rng.randint(0, len(lines)), rng.choice(junk))
+        path = store.reviews_dir / "ali.jsonl"
+        path.parent.mkdir()
+        path.write_text("\n".join(lines) + "\n" + rng.choice(["", '{"type": "ver']), encoding="utf-8")  # cut off
+        log = accounts.AuditLog(store.reviews_dir / "audit")
+        log.path.write_text(rng.choice(junk[:5]), encoding="utf-8")
+        with redirect_stderr(io.StringIO()) as warnings:
+            log.record("admin", "add", "x")
+            self.assertEqual([r["action"] for r in log.query()["rows"]], ["add"])
+            self.assertEqual(store.reviews().records, rows)
+            store._append({"type": "blind", "reviewer": "ali", "item_id": items[0]["id"], "item_hash": "h", "answer": None})
+            self.assertEqual(store.reviews().records[:-1], rows)
+            self.assertEqual(store.reviews().records[-1]["item_hash"], "h")
+        self.assertIn("damaged", warnings.getvalue())
 
     @prop("fbbda7c", n=10)
     def test_reviewers_see_the_key_anywhere_and_store_what_they_picked(self, rng):
@@ -637,7 +718,7 @@ class SignInProperties(TempDirCase):
                 recent = [f for f in failures if clock.t - f[0] < 900]
                 pair = sum(f[1:3] == (name, ip) and not f[3]["cleared"] for f in recent)
                 blocked = pair >= 5 or sum(f[2] == ip for f in recent) >= 30 or sum(f[1] == name for f in recent) >= 100
-                self.assertEqual(limiter.allowed(name, ip) > 0, blocked)
+                self.assertEqual(limiter.start(name, ip) > 0, blocked)
                 if blocked:
                     continue
                 if rng.random() < .1:
@@ -647,7 +728,7 @@ class SignInProperties(TempDirCase):
                     continue
                 failures.append((clock.t, name, ip, {"cleared": False}))
                 due = clock.t - audited.get(name, 0) >= 60
-                self.assertEqual(limiter.failure(name, ip), due)
+                self.assertEqual(limiter.failure(name), due)
                 if due:
                     audited[name] = clock.t
 
@@ -656,7 +737,9 @@ class SignInProperties(TempDirCase):
         limiter = review._LoginAttempts()
         with mock.patch.object(review._LoginAttempts, "MAX_KEYS", 20):
             for number in range(200):
-                limiter.failure(f"n{rng.random()}", f"ip{rng.random()}")
+                name = f"n{rng.random()}"
+                limiter.start(name, f"ip{rng.random()}")
+                limiter.failure(name)
                 sizes = [len(d) for d in (limiter._by_name, limiter._by_ip, limiter._by_name_ip, limiter._audited)]
                 self.assertLessEqual(max(sizes), 21)
 
@@ -713,7 +796,7 @@ class ServerProperties(TempDirCase):
         rng = random.Random(0)
         write_jsonl(self.tmp / "data" / "seed" / "items.jsonl", [make_item(rng, n) for n in range(30)])
 
-    def serve(self, log=None):
+    def serve(self, log=None, timeout=None):
         """A server with its own accounts, sessions and limiter; returns ``call(method, path, body, **headers)``."""
         folder = self.fresh_dir()
         self.users = folder / "users"
@@ -724,15 +807,17 @@ class ServerProperties(TempDirCase):
         store = review.ReviewStore(self.tmp / "data", folder / "validation")
         self.people.sessions = sessions.Sessions()
         handler = review.make_handler(store, self.people, self.people.sessions, self.audit, request_log=log)
+        handler.timeout = timeout or handler.timeout
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = server.server_address[1]
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
 
-        def call(method, path, body=None, **headers):
+        def call(method, path, body=None, raw=None, **headers):
             connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=300)
             headers = {k.replace("_", "-"): v for k, v in headers.items()}
-            connection.request(method, path, json.dumps(body) if body is not None else None,
+            connection.request(method, path, raw or (json.dumps(body) if method == "POST" else None),
                                {"Content-Type": "application/json", **headers})
             reply = connection.getresponse()
             data = reply.read()
@@ -763,6 +848,88 @@ class ServerProperties(TempDirCase):
         # The real person, elsewhere, still gets in.
         good = {"Authorization": self.basic("ali", "ali-pass-123"), "X_Forwarded_For": "8.8.8.8"}
         self.assertEqual(call("GET", "/api/items", **good)[0], 200)
+
+    @prop("#15", n=2)
+    def test_guesses_sent_all_at_once_are_limited_too(self, rng):
+        call, checked, together = self.serve(), [], threading.Barrier(12)
+
+        def slow_check(password, encoded):
+            checked.append(password)
+            threading.Event().wait(.2)
+
+        def guess(number):
+            together.wait()
+            if number % 2:
+                return call("POST", "/api/login", {"name": "ali", "password": "guess"})[0]
+            return call("GET", "/api/items", Authorization=self.basic("ali", "guess"))[0]
+        with mock.patch.object(accounts, "verify_password", slow_check), ThreadPoolExecutor(12) as pool:
+            codes = Counter(pool.map(guess, range(12)))
+        self.assertEqual((len(checked), codes), (5, {401: 5, 429: 7}))
+
+    @prop("#15", n=2)
+    def test_a_script_with_the_right_password_is_never_limited(self, rng):
+        call, together = self.serve(), threading.Barrier(12)
+        good = {"Authorization": self.basic("ali", "ali-pass-123")}
+        self.assertEqual(call("GET", "/api/whoami", **good)[1]["reviewer"], "ali")
+
+        def fetch(_):
+            together.wait()
+            return call("GET", "/api/me/stats", **good)[0]
+        real, slow = self.people._lookup, threading.Event()
+        with mock.patch.object(self.people, "_lookup", lambda name: (slow.wait(.05), real(name))[1]), \
+                ThreadPoolExecutor(12) as pool:
+            self.assertEqual(set(pool.map(fetch, range(12))), {200})
+
+    @prop("#15", n=6)
+    def test_a_password_typed_as_the_name_is_not_kept(self, rng):
+        call, secret = self.serve(), f"tehran-{rng.randrange(10**6)}"
+        name = rng.choice([secret, "ali"])
+        if rng.random() < .5:
+            call("POST", "/api/login", {"name": name, "password": "x"})
+        else:
+            call("GET", "/api/items", Authorization=self.basic(name, "x"))
+        row, = self.audit.query(action="login_failed")["rows"]
+        self.assertEqual((row["actor"], row["target"]), ("ali", "ali") if name == "ali" else ("(unknown)", "(unknown)"))
+
+    @prop("#15", n=6)
+    def test_any_json_gets_an_answer(self, rng):
+        """Whatever is in the fields, the server replies and stores nothing that breaks a page."""
+        call = self.serve()
+        cookie = self.sign_in(call, "admin", "admin-pass-1")
+        items = call("GET", "/api/items", Cookie=cookie)[1]
+        odd = [None, True, 0, -1, 5, 1.5, float("inf"), float("nan"), "", "x", "\ud800", [], ["x"], [[]], {}, {"a": 1}]
+        for answer, item in zip(odd, rng.sample(items, len(odd))):  # each on an item nobody has answered
+            version = call("GET", f"/api/items/{item['id']}", Cookie=cookie)[1]["version"]
+            body = {"item_id": item["id"], "answer": answer, "version": version}
+            self.assertIn(call("POST", "/api/blind", body, Cookie=cookie)[0], (200, 400), body)
+        for _ in range(25):
+            item = rng.choice(items)["id"]
+            body = {"item_id": item if rng.random() < .8 else rng.choice(odd), "answer": rng.choice(odd),
+                    "verdict": rng.choice(["wrong", *odd]),
+                    "flags": rng.choice([["ambiguous"], *odd]), "comment": rng.choice(["fine", *odd]),
+                    "suggested_answer": rng.choice(odd), "action": rng.choice(["add", "role", *odd]), "name": rng.choice(odd),
+                    "version": call("GET", f"/api/items/{item}", Cookie=cookie)[1]["version"]}
+            path = rng.choice(["/api/blind", "/api/blind", "/api/verdict", "/api/users", "/api/password", "/api/login"])
+            status = call("POST", path, body if rng.random() < .9 else rng.choice(odd), Cookie=cookie)[0]
+            self.assertIn(status, (200, 400, 401, 403, 409, 429), (path, body))
+        raw = json.dumps(call("GET", "/api/admin/activity?limit=500", Cookie=cookie)[1])
+        self.assertNotRegex(raw, "NaN|Infinity")  # a browser can't parse those
+
+    @prop("#15", n=8)
+    def test_a_request_can_neither_fill_memory_nor_hold_a_thread(self, rng):
+        call = self.serve(timeout=.4)
+        address = ("127.0.0.1", self.port)
+        head = "POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+        length, want = rng.choice([("999999999", 413), (str(review._MAX_BODY + 1), 413), ("-1", 400), ("many", 400)])
+        with socket.create_connection(address, timeout=20) as sock:  # refused from the header, before any body
+            sock.sendall(f"{head}Content-Length: {length}\r\n\r\n".encode())
+            self.assertIn(str(want).encode(), sock.recv(100).split(b"\r\n")[0])
+        whole = f"{head}Content-Length: 50\r\n\r\n{{}}"
+        with socket.create_connection(address, timeout=20) as sock:  # stops half way, anywhere
+            sock.sendall(whole[:rng.randint(1, len(whole))].encode())
+            self.assertEqual(sock.recv(100), b"")
+        nested = call("POST", "/api/login", None, raw="[" * 30_000)[0]
+        self.assertEqual(nested, 400)
 
     @prop("361d0c8", n=4)
     def test_a_new_password_ends_every_other_session(self, rng):

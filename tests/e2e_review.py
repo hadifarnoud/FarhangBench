@@ -212,8 +212,10 @@ def http_phase(run, base, ctx, tmp):
         status, body, headers = anon.call("/api/items", headers=bad)
         expect(status == 429 and body.get("retry_after", 0) > 0 and "WWW-Authenticate" not in headers,
                f"6th try: {status} {body}")
-        log = admin.call("/api/admin/audit?action=login_failed&actor=basic-bot")[1]
+        log = admin.call("/api/admin/audit?action=login_failed&actor=(unknown)&limit=500")[1]
         expect(log["total"] >= 1, f"Basic failures audited: {log}")
+        everything = json.dumps(admin.call("/api/admin/audit?limit=500")[1])
+        expect("basic-bot" not in everything and "ghost" not in everything, "names nobody has are not written down")
         return "5x 401 then 429 JSON for Basic auth, login_failed audited, no WWW-Authenticate"
 
     def create_reviewer():
@@ -349,13 +351,49 @@ def http_phase(run, base, ctx, tmp):
 
     def progress_comments_admin_only():
         admin_body = admin.call("/api/progress")[1]
-        expect(admin_body["problems"] and all("comments" in p for p in admin_body["problems"]),
-               "admins get the comments on open problems")
+        problems = {p["id"]: p for p in admin_body["problems"]}
+        expect("comments" in problems[ctx["reviewed_item"]], "admins get the comments on items they peeked at")
+        unseen = problems[ctx["ui_audit_item"]]
+        expect(unseen["hidden"] and "comments" not in unseen, f"but not on items they haven't seen: {unseen}")
         sara_body = sara.call("/api/progress")[1]
         expect(sara_body["problems"] and all("comments" not in p for p in sara_body["problems"]),
                "reviewers get no comments key, so colleagues' comments stay private")
         expect(len(admin_body["problems"]) == len(sara_body["problems"]), "same problems, just without comments")
-        return f"{len(admin_body['problems'])} open problems; comments only in the admin response"
+        expect(sara.call("/api/export")[0] == 403 and admin.call("/api/export")[0] == 200, "only admins export")
+        expect(admin.call("/api/admin/audit?action=export")[1]["rows"][0]["actor"] == ADMIN, "and it is on record")
+        return f"{len(admin_body['problems'])} open problems; comments only for an admin who has seen the item"
+
+    def nothing_names_the_answer():
+        rows = sara.call("/api/items")[1]
+        text = " ".join(r["id"] for r in rows)
+        expect(not re.search("fake|real|taarof-", text), "ids that name the answer")
+        stored = stored_items(data)
+        real = next(i for i, (_, it) in stored.items() if it.get("images"))
+        view = view_of(sara, real)
+        expect(view["id"] != real and view["id"] in text and set(view["images"][0]) == {"path"}, view)
+        status, key, _ = pick(sara, view["id"], 0)
+        expect(status == 200 and key["images"][0]["source_url"] and key["data_id"] == real, f"{status} {key}")
+        expect(records(tmp, "sara", real), "stored under the id in the data files")
+        order = [r["id"] for r in rows if r["source"] == "ffe_hallu"]
+        kinds = {view: "fake" in real for real in stored if "x-ffe_hallu-" in real for view in [view_of(sara, real)["id"]]}
+        runs = sum(kinds[a] != kinds[b] for a, b in zip(order, order[1:]))
+        expect(runs > 100, f"real and fake idioms are mixed: {runs} changes in {len(order)}")
+        return f"{real} is shown as {view['id']}; {runs} changes between real and fake over {len(order)} idioms"
+
+    def damaged_line_and_bad_requests():
+        file = tmp / "validation" / "sara.jsonl"
+        file.write_bytes(file.read_bytes() + b"<<<<<<< HEAD\n{\"type\": \"bli")
+        before = len(admin.call(f"/api/admin/activity?reviewer={REVIEWER}&limit=500")[1]["rows"])
+        expect(pick(sara, ctx["spare_native"][-1], 0)[0] == 200, "answers are still accepted")
+        after = len(admin.call(f"/api/admin/activity?reviewer={REVIEWER}&limit=500")[1]["rows"])
+        expect(after == before + 1, f"{before} records, then {after}")
+        status, body, _ = sara.call("/api/verdict", {"item_id": ctx["spare_native"][-1], "verdict": "wrong", "comment": 5})
+        expect(status == 400, f"a comment that isn't text: {status} {body}")
+        host, port = base.removeprefix("http://").split(":")
+        with socket.create_connection((host, int(port)), timeout=TIMEOUT) as sock:
+            sock.sendall(b"POST /api/login HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\n\r\n")
+            expect(b" 413 " in sock.recv(200), "a huge request is refused from its header")
+        return f"{after} records around a damaged line; 400 and 413 for bad requests"
 
     def own_password_change():
         other = Client(base)
@@ -534,6 +572,7 @@ def http_phase(run, base, ctx, tmp):
                      ("admin item audit records a peek", admin_peek),
                      ("disabling a reviewer ends their session", disable_kills_session),
                      ("progress comments are admin-only", progress_comments_admin_only),
+                     ("nothing names the answer before it is given", nothing_names_the_answer),
                      ("own password change keeps its session", own_password_change),
                      ("cross-origin POST refused", csrf),
                      ("queue is slim and gzipped", slim_gzipped_listing),
@@ -542,6 +581,7 @@ def http_phase(run, base, ctx, tmp):
                      ("stale and out-of-range picks are refused", stale_picks_refused),
                      ("editing an item records a revision with a diff", edit_makes_a_revision),
                      ("restart adds no duplicate revisions", revisions_survive_restart),
+                     ("a damaged line and bad requests do no harm", damaged_line_and_bad_requests),
                      ("request log has one clean line per request", request_log), ("sign out", logout)]:
         if not run.step(P, name, fn):
             return False

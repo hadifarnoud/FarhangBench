@@ -48,7 +48,7 @@ There are two kinds of account:
 
   The People tab can also reset a forgotten password (a new one-time password), change someone's role, edit their display name, disable and re-enable an account, or remove it. Reset, re-role, disable and remove sign the person out everywhere. A disabled account can't sign in at all, but its reviews stay. Removing an account also keeps the reviews it wrote. Reviewers can change their own password with the *Password* button; it asks for the current password and signs their other sessions out.
 
-Every account change and sign-in is appended to `audit.jsonl` on the volume, visible to admins in the page (Audit log).
+Every account change, sign-in, peek at a key and download of the reviews is appended to `audit.jsonl` on the volume, visible to admins in the page (Audit log). A failed sign-in with a name nobody has is logged as `(unknown)`, in case it was a password typed into the wrong box.
 
 A person's sign-in name is also their reviewer id (`validation/<name>.jsonl`). Item authors can't validate their own items: set `metadata.author` on an item to the author's reviewer name. For imported datasets, `authors` in `config/sources.json` lists their authors' reviewer names (ISN: `hamidreza-saffari`, `mohammadamin-shafiei`, `donya-rooein`, `francesco-pierri`, `debora-nozza`). Give those people exactly these sign-in names: they can still review and flag that dataset's items, but their verdicts don't count towards validation.
 
@@ -89,7 +89,9 @@ Then `python -m farhang review --summary` and `python -m farhang report` use the
 - **Security.**
   - The pod runs as UID 10001 with a read-only root filesystem and all capabilities dropped. The namespace enforces the `restricted` Pod Security standard.
   - Sign-in is a cookie session from the in-page form (`fb_session`, `Secure`, `HttpOnly`, `SameSite=Strict`); HTTP Basic auth remains for scripts. Serve it over HTTPS only (the Ingress redirects HTTP).
-  - The answer key of an item is sent only after the signed-in reviewer has submitted a blind answer to it — except in the admin audit view, which records and audits the "peek" and then refuses that admin's blind answer.
+  - The answer key of an item is sent only after the signed-in reviewer has submitted a blind answer to it — except in the admin audit view, which records and audits the "peek" and then refuses that admin's blind answer. Admins see other reviewers' verdicts and notes on an item only after answering it or peeking at it. The zip download holds all of them, so each download is audited.
+  - Requests over 64 KB are refused, and a client that stops sending is dropped after 30 seconds. A sign-in try counts against the limits before its password is checked.
 - **Health.** `/healthz` needs no sign-in, and both probes use it.
+- **Damaged files.** A review or audit line that can't be read is skipped with a warning in the log, and the rest keep working. Look for `skipped a damaged line` after a crash or a full disk.
 - **Resources.** The pod uses about 110 MiB: it keeps all 8,739 items in memory and reloads them only when the data files change. Building a reviewer's queue takes about 0.3 s of CPU. The requests and limits leave plenty of room.
 - **Logs.** One line per request on stdout: time, method, path without its query string, status, milliseconds and the signed-in name. Health checks and static files are left out.

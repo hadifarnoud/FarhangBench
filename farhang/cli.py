@@ -221,6 +221,9 @@ def _resume(out, args):
                          f"and this run uses {args.max_tokens}; pass the same --max-tokens or --profile")
     samples = {(r["eval"].get("per_source"), r["eval"].get("sample_seed")) for r in previous if "eval" in r}
     if samples - {(args.per_source, args.seed if args.per_source else None)}:
+        if samples == {(None, None)}:
+            raise SystemExit(f"cannot resume: {out} predates sample tracking, so it can't be checked against "
+                             f"--per-source {args.per_source}; start a new --out-dir")
         raise SystemExit(f"cannot resume: {out} was sampled with different --per-source/--seed values "
                          f"({', '.join(sorted(map(str, samples)))}); pass the same ones, or start a new --out-dir")
     return previous

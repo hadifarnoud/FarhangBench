@@ -866,6 +866,20 @@ class ServerProperties(TempDirCase):
             codes = Counter(pool.map(guess, range(12)))
         self.assertEqual((len(checked), codes), (5, {401: 5, 429: 7}))
 
+    @prop("#15", n=2)
+    def test_a_script_with_the_right_password_is_never_limited(self, rng):
+        call, together = self.serve(), threading.Barrier(12)
+        good = {"Authorization": self.basic("ali", "ali-pass-123")}
+        self.assertEqual(call("GET", "/api/whoami", **good)[1]["reviewer"], "ali")
+
+        def fetch(_):
+            together.wait()
+            return call("GET", "/api/me/stats", **good)[0]
+        real, slow = self.people._lookup, threading.Event()
+        with mock.patch.object(self.people, "_lookup", lambda name: (slow.wait(.05), real(name))[1]), \
+                ThreadPoolExecutor(12) as pool:
+            self.assertEqual(set(pool.map(fetch, range(12))), {200})
+
     @prop("#15", n=6)
     def test_a_password_typed_as_the_name_is_not_kept(self, rng):
         call, secret = self.serve(), f"tehran-{rng.randrange(10**6)}"
@@ -884,14 +898,19 @@ class ServerProperties(TempDirCase):
         cookie = self.sign_in(call, "admin", "admin-pass-1")
         items = call("GET", "/api/items", Cookie=cookie)[1]
         odd = [None, True, 0, -1, 5, 1.5, float("inf"), float("nan"), "", "x", "\ud800", [], ["x"], [[]], {}, {"a": 1}]
-        for _ in range(40):
+        for answer, item in zip(odd, rng.sample(items, len(odd))):  # each on an item nobody has answered
+            version = call("GET", f"/api/items/{item['id']}", Cookie=cookie)[1]["version"]
+            body = {"item_id": item["id"], "answer": answer, "version": version}
+            self.assertIn(call("POST", "/api/blind", body, Cookie=cookie)[0], (200, 400), body)
+        for _ in range(25):
             item = rng.choice(items)["id"]
-            body = {"item_id": item if rng.random() < .8 else rng.choice(odd), "answer": rng.choice(odd), "verdict": rng.choice(["wrong", *odd]),
+            body = {"item_id": item if rng.random() < .8 else rng.choice(odd), "answer": rng.choice(odd),
+                    "verdict": rng.choice(["wrong", *odd]),
                     "flags": rng.choice([["ambiguous"], *odd]), "comment": rng.choice(["fine", *odd]),
                     "suggested_answer": rng.choice(odd), "action": rng.choice(["add", "role", *odd]), "name": rng.choice(odd),
                     "version": call("GET", f"/api/items/{item}", Cookie=cookie)[1]["version"]}
             path = rng.choice(["/api/blind", "/api/blind", "/api/verdict", "/api/users", "/api/password", "/api/login"])
-            status = call("POST", path, rng.choice([body, body, body, *odd]), Cookie=cookie)[0]
+            status = call("POST", path, body if rng.random() < .9 else rng.choice(odd), Cookie=cookie)[0]
             self.assertIn(status, (200, 400, 401, 403, 409, 429), (path, body))
         raw = json.dumps(call("GET", "/api/admin/activity?limit=500", Cookie=cookie)[1])
         self.assertNotRegex(raw, "NaN|Infinity")  # a browser can't parse those

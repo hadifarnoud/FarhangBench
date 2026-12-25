@@ -839,6 +839,9 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             header = self.headers.get("Authorization")
             if not header or not header.startswith("Basic "):
                 return None
+            user = accounts.remembered(header)
+            if user:  # a script's many requests are no guesses
+                return user
             name = ""
             try:
                 name = reviewer_slug(base64.b64decode(header[6:]).decode("utf-8").split(":", 1)[0])

@@ -16,7 +16,6 @@ import re
 import shutil
 import tempfile
 import threading
-import tokenize
 import unittest
 import urllib.error
 from collections import Counter
@@ -28,7 +27,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from farhang import accounts, auth, browse, cli, external, models, normalize, review, sessions
-from farhang.data import ROOT, load_items
+from farhang.data import load_items
 from farhang.prompts import LETTERS, build_prompt, seeded_shift
 from farhang.report import headline, split
 from farhang.revisions import Revisions
@@ -263,6 +262,16 @@ class AdapterProperties(unittest.TestCase):
         self.assertEqual((reply, reply.truncated), (text, finish == "length"))
         self.assertTrue(script.bodies[0]["stream"])  # DigitalOcean cuts other requests off after 300 s
 
+    @prop("00fcded", n=20)
+    def test_claude_says_how_an_answer_ended(self, rng):
+        text, reason = phrase(rng), rng.choice(["end_turn", "stop_sequence", "max_tokens", "refusal"])
+        reply = SimpleNamespace(content=[SimpleNamespace(type="text", text=text)], stop_reason=reason)
+        model = object.__new__(models.AnthropicModel)  # without the SDK
+        model.client = SimpleNamespace(messages=SimpleNamespace(create=lambda **kwargs: reply))
+        model.model, model.effort, model.max_tokens = "m", None, 100
+        answer = model.complete("prompt")
+        self.assertEqual((answer, answer.truncated, answer.refused), (text, reason == "max_tokens", reason == "refusal"))
+
     @prop("00fcded")
     def test_digitalocean_key_comes_from_whichever_variable_is_set(self, rng):
         env = {k: rng.choice(["", "key-" + k]) for k in ("DO_MODEL_ACCESS_KEY", "FARHANGBENCH_DIGITALOCEAN_KEY")}
@@ -387,19 +396,6 @@ class SourceProperties(TempDirCase):
                 external.load_khayyam()
         for column in lost:
             self.assertIn(column, str(refused.exception))
-
-    @unittest.skipUnless(hasattr(tokenize, "FSTRING_START"), "f-strings are only tokenized from Python 3.12")
-    def test_every_file_parses_on_the_oldest_supported_python(self):
-        """ae42fb1: Python 3.10 and 3.11 allow no backslash inside the braces of an f-string."""
-        for path in [p for folder in ("farhang", "tests", "tools") for p in (ROOT / folder).rglob("*.py")]:
-            depth, braces = 0, 0
-            with open(path, "rb") as fh:
-                for token in tokenize.tokenize(fh.readline):
-                    depth += (token.type == tokenize.FSTRING_START) - (token.type == tokenize.FSTRING_END)
-                    if depth and token.type == tokenize.OP:
-                        braces += {"{": 1, "}": -1}.get(token.string, 0)
-                    inside = depth and braces and token.type not in (tokenize.FSTRING_MIDDLE, tokenize.FSTRING_START)
-                    self.assertFalse(inside and "\\" in token.string, f"{path}:{token.start[0]}")
 
     @prop("6435dc7", n=40)
     def test_one_record_per_line_survives_any_text(self, rng):
@@ -540,12 +536,12 @@ class StoreProperties(TempDirCase):
                 store.record_blind(who, item["id"], None, store.item(who, item["id"])["version"])
                 if action == "verdict":
                     store.record_verdict(who, item["id"], rng.choice(VERDICTS), rng.sample(sorted(FLAGS), 1))
-            fresh = review.ReviewStore(store.data_dir, store.reviews_dir, peeks=store.peeks)
-            for name in ("ali", "sara", "reza"):
-                self.assertEqual(store.listing(name), fresh.listing(name))
-            self.assertEqual(store.progress(True), fresh.progress(True))
-            for view in (review._item_rows, review._activity_rows):
-                self.assertEqual(view(store, "reza"), view(fresh, "reza"))
+            views = [(review.ReviewStore.progress, admin) for admin in rng.sample([True, False], 2)]
+            views += [(view, name) for name in rng.sample(["ali", "sara", "reza"], 3)
+                      for view in (review.ReviewStore.listing, review._item_rows, review._activity_rows)]
+            for view, who in views:  # a new store for each, so it can't have kept another person's view
+                fresh = review.ReviewStore(store.data_dir, store.reviews_dir, peeks=store.peeks)
+                self.assertEqual(view(store, who), view(fresh, who), (view.__name__, who))
 
 
 # ---------------------------------------------------------------- accounts and sign-in

@@ -15,11 +15,9 @@ temporary copy of the real ``data/`` (one step edits an item), then:
 
 Artifacts go to ``artifacts/e2e-review/<timestamp>/``: ``report.json`` (every step, pass or fail) plus the PNGs.
 
-Playwright isn't a dependency of the project. Install it once anywhere outside the repo and point
-``FARHANG_E2E_PLAYWRIGHT`` at that directory (browsers come from ``~/.cache/ms-playwright``)::
+Only this test needs Playwright (``FARHANG_E2E_PLAYWRIGHT`` points at an installation elsewhere)::
 
-    mkdir -p ~/.cache/farhang-e2e && cd ~/.cache/farhang-e2e && npm init -y && npm install --save-exact playwright@1.62.0
-    npx playwright install chromium   # only if that browser build isn't cached yet
+    cd tests/browser && npm ci && npx playwright install chromium
 
 ``--no-browser`` runs the HTTP part only. Exit status is 0 only when every step passed.
 """
@@ -50,7 +48,7 @@ from farhang.auth import user_line  # noqa: E402
 ADMIN, ADMIN_PW = "admin", "admin-pass-e2e-1"
 REVIEWER, REVIEWER_DISPLAY = "sara", "سارا"
 REVIEWER_PW = "sara-chosen-pass-42"
-DEFAULT_PLAYWRIGHT = Path.home() / ".cache" / "farhang-e2e"
+DEFAULT_PLAYWRIGHT = ROOT / "tests" / "browser"
 TIMEOUT = 300  # seconds per request: password hashing alone takes many seconds on a heavily loaded machine
 
 

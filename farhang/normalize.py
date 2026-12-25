@@ -22,7 +22,6 @@ _CHAR_MAP = str.maketrans({
 _PERSIAN_DIGITS = "۰۱۲۳۴۵۶۷۸۹"
 _ARABIC_DIGITS = "٠١٢٣٤٥٦٧٨٩"
 _DIGITS = str.maketrans(_PERSIAN_DIGITS + _ARABIC_DIGITS, "0123456789" * 2)
-_TO_PERSIAN_DIGITS = str.maketrans("0123456789", _PERSIAN_DIGITS)
 
 # Harakat, tanwin, shadda, sukun, superscript alef, hamza above/below (ezafe), tatweel.
 _DIACRITICS = re.compile("[ً-ٰٟـ]")
@@ -52,10 +51,6 @@ def strict_clean(text: str) -> str:
     text = unicodedata.normalize("NFC", text.strip())
     text = text.strip("«»\"'“”`")
     return _SPACES.sub(" ", text).strip()
-
-
-def to_persian_digits(text: str) -> str:
-    return text.translate(_TO_PERSIAN_DIGITS)
 
 
 def to_ascii_digits(text: str) -> str:
@@ -126,7 +121,7 @@ def char_similarity(a: str, b: str) -> float:
     """Levenshtein similarity in [0, 1] on normalised strings with spaces removed."""
     a = normalize(a).replace(" ", "")
     b = normalize(b).replace(" ", "")
-    if not a and not b:
+    if a == b:
         return 1.0
     if not a or not b:
         return 0.0

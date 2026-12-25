@@ -36,7 +36,7 @@ def _hash(token):
 
 
 class Sessions:
-    """The active sign-in sessions: ``create``, ``get``, ``revoke``, ``revoke_user`` and ``list_user``."""
+    """The active sign-in sessions: ``create``, ``get``, ``revoke`` and ``revoke_user``."""
 
     def __init__(self, path=None):
         self.path = Path(path) if path else None
@@ -128,13 +128,6 @@ class Sessions:
                 del self._sessions[h]
             if gone:
                 self._save()
-
-    def list_user(self, name):
-        """``name``'s sessions, most recently seen first (token hashes are never returned)."""
-        with self._lock:
-            rows = [dict(s) for s in self._sessions.values() if s["name"] == name]
-        rows.sort(key=lambda s: s["last_seen"], reverse=True)
-        return rows
 
     def count(self, name):
         """How many sessions ``name`` currently has."""

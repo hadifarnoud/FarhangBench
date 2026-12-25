@@ -9,7 +9,6 @@ See docs/LITERATURE_REVIEW.md (section 7) for why each source was included or le
 import ast
 import csv
 import html
-import io
 import json
 import os
 import random

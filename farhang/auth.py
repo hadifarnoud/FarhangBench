@@ -11,7 +11,6 @@ import hashlib
 import hmac
 import os
 import secrets
-import threading
 from pathlib import Path
 
 from .validation import reviewer_slug
@@ -87,12 +86,11 @@ def env_users():
 
 
 class Users:
-    """The accounts in a users file; ``check`` returns the reviewer name for valid credentials, else None."""
+    """The accounts in a users file, re-read when it changes."""
 
     def __init__(self, path):
         self.path = Path(path)
-        self._lock = threading.Lock()
-        self._stamp, self._users, self._ok = None, {}, {}
+        self._stamp, self._users = None, {}
 
     def _load(self):
         stamp = os.stat(self.path).st_mtime_ns
@@ -103,26 +101,5 @@ class Users:
                 if line and not line.startswith("#") and ":" in line:
                     name, encoded = line.split(":", 1)
                     users[reviewer_slug(name)] = encoded.strip()
-            self._stamp, self._users, self._ok = stamp, users, {}
+            self._stamp, self._users = stamp, users
         return self._users
-
-    def check(self, authorization):
-        """Parse a ``Basic`` Authorization header and verify it."""
-        if not authorization or not authorization.startswith("Basic "):
-            return None
-        try:
-            name, password = base64.b64decode(authorization[6:]).decode("utf-8").split(":", 1)
-        except (ValueError, UnicodeDecodeError):
-            return None
-        name = reviewer_slug(name)
-        with self._lock:
-            users = self._load()
-            # PBKDF2 is slow on purpose; remember credentials that already passed so each request doesn't pay it.
-            token = hashlib.sha256(authorization.encode("utf-8")).hexdigest()
-            if self._ok.get(name) == token:
-                return name
-        if name in users and verify_password(password, users[name]):
-            with self._lock:
-                self._ok[name] = token
-            return name
-        return None

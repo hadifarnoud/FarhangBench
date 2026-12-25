@@ -61,5 +61,5 @@ No Persian arena, no Dari benchmark, and no validated Persian translationese ben
 - ~~Shuffle options per reviewer~~ (done in #9).
 - Add a sensitivity tag and a "skip: contested" button (see section 2).
 - Add a pairwise preference mode for writing items.
-- Show reviewers which items need a second review, so 292 items reach validation with the fewest reviews.
+- Show reviewers which items need a second review, so 289 items reach validation with the fewest reviews.
 - Add a regional field to reviewer profiles (province or diaspora) so that coverage across Iran can be reported.

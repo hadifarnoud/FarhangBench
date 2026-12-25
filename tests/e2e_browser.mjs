@@ -20,6 +20,7 @@ await context.grantPermissions(["clipboard-read", "clipboard-write"]).catch(() =
 await context.addInitScript(() => {
   document.addEventListener("securitypolicyviolation", e => console.error(`CSP violation: ${e.violatedDirective} blocked ${e.blockedURI || "inline"}`));
 });
+context.setDefaultTimeout(240000);  // generous, for a heavily loaded machine
 const page = await context.newPage();
 page.on("console", msg => {
   const text = msg.text(), type = msg.type();
@@ -52,6 +53,7 @@ async function snap(name, again) {
     for (const scheme of SCHEMES) {
       await page.setViewportSize({ width, height });
       await page.emulateMedia({ colorScheme: scheme });
+      await resized();
       if (again) await again();
       await page.waitForTimeout(150);
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -68,8 +70,11 @@ async function snap(name, again) {
   }
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.emulateMedia({ colorScheme: "light" });
+  await resized();
   if (again) await again();
 }
+// Menus close on resize, and on a loaded machine that event can arrive late: let it fire before reopening one.
+const resized = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
 const go = async hash => { await page.evaluate(h => { location.hash = h; }, hash); };
 const settle = () => page.waitForLoadState("networkidle").catch(() => {});
 
@@ -99,7 +104,7 @@ try {
   await step("admin signs in", async () => {
     await page.fill("#li-pass", cfg.adminPassword);
     await page.click("#li-btn");
-    await page.waitForSelector("#queue-list .qrow", { timeout: 30000 });
+    await page.waitForSelector("#queue-list .qrow");
     await page.waitForSelector("#start-btn");
     expect(await page.isVisible("#admin-menu-btn"), "admin menu visible");
     await snap("03-review-start");
@@ -169,7 +174,7 @@ try {
 
   await step("Items explorer", async () => {
     await go("#/admin/items");
-    await page.waitForSelector("tr[data-act=audit-open]", { timeout: 30000 });
+    await page.waitForSelector("tr[data-act=audit-open]");
     await snap("17-items");
   });
 
@@ -189,6 +194,16 @@ try {
     await go(`#/review/${encodeURIComponent(cfg.reviewedItem)}`);
     await page.waitForSelector(".notice.t-violet");
     return "peek recorded; review page now refuses a blind answer";
+  });
+
+  await step("Item audit lists revisions with a field diff", async () => {
+    await go(`#/admin/items/${encodeURIComponent(cfg.editedItem)}`);
+    await page.waitForSelector("#revisions .revision[data-version='2'] table");
+    const text = await page.textContent("#revisions .revision[data-version='2']");
+    expect(text.includes("prompt") && text.includes("metadata.variation_note") && text.includes("current"), text);
+    expect((await page.textContent("#revisions .revision[data-version='1']")).includes("2 reviews"), "reviews on v1");
+    await page.locator("#revisions").scrollIntoViewIfNeeded();
+    await snap("19b-item-revisions", () => page.locator("#revisions").scrollIntoViewIfNeeded());
   });
 
   await step("Audit log shows the peek", async () => {
@@ -226,11 +241,11 @@ try {
     await page.fill("#pw1", cfg.newUserPassword);
     await page.fill("#pw2", cfg.newUserPassword);
     await page.click("#pw-save");
-    await page.waitForSelector("#queue-list .qrow", { timeout: 30000 });
+    await page.waitForSelector("#queue-list .qrow");
     expect(!(await page.isVisible("#admin-menu-btn")), "reviewer has no admin menu");
   });
 
-  let firstUrl = "";
+  let firstUrl = "", picked = "";
   await step("review an item blind with the keyboard", async () => {
     await go(`#/review/${encodeURIComponent(cfg.browserItem)}`);
     await page.waitForSelector(".option[data-act=pick]");
@@ -238,11 +253,14 @@ try {
     await page.click("h1");
     await page.keyboard.press("2");
     expect(await page.getAttribute(".option[data-i='1']", "aria-checked") === "true", "2 picks option 2");
+    picked = await page.textContent(".option[data-i='1'] .opt-text");
     await snap("06-review-blind");
     firstUrl = page.url();
     await page.keyboard.press("Enter");
     await page.waitForSelector(".verdict-card");
-    expect(await page.isVisible(".option.is-key"), "key shown after answering");
+    expect(await page.textContent(".option.is-key .opt-text") === cfg.browserKey, "the key is on the right option");
+    const mine = page.locator(".option", { hasText: "Your answer" }).locator(".opt-text");
+    expect(await mine.textContent() === picked, "'Your answer' is on the option picked");
   });
 
   await step("judge the key: verdict, flag, comment, auto-advance", async () => {
@@ -298,13 +316,33 @@ try {
     await page.waitForSelector("#login-form");
   });
 
+  await step("an edited item is marked changed since your review", async () => {
+    await page.fill("#li-name", cfg.seededReviewer);
+    await page.fill("#li-pass", cfg.seededPassword);
+    await page.click("#li-btn");
+    await page.waitForSelector("#queue-list .qrow");
+    await go("#/me");
+    const entry = page.locator(".feed li", { hasText: cfg.editedItem });
+    await entry.waitFor();
+    expect((await entry.textContent()).includes("changed since your review"), "My work marks it");
+    await snap("24-my-work-changed");
+    await go(`#/review/${encodeURIComponent(cfg.editedItem)}`);
+    await page.waitForSelector(".option[data-act=pick]");
+    expect((await page.textContent("#pane")).includes("changed since your review"), "notice on the item");
+    expect((await page.textContent(`.qrow[data-id="${cfg.editedItem}"]`)).includes("changed since your review"), "queue chip");
+    await snap("25-review-changed");
+    await page.click("#user-menu-btn");
+    await page.click("#signout-btn");
+    await page.waitForSelector("#login-form");
+  });
+
   await step("local mode: no sign-in, name in the top bar", async () => {
     await page.goto(cfg.localBase + "/");
     await page.waitForSelector("#who");
     await snap("30-local-welcome");
     await page.fill("#who", "local tester");
     await page.press("#who", "Enter");
-    await page.waitForSelector("#queue-list .qrow", { timeout: 30000 });
+    await page.waitForSelector("#queue-list .qrow");
     expect(await page.inputValue("#who") === "local-tester", "name normalised");
     expect(await page.isVisible("#admin-menu-btn"), "admin views available locally");
     await page.click("#start-btn");

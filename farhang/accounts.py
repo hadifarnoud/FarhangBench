@@ -67,8 +67,8 @@ class AuditLog:
         """``{total, rows}``, newest first, optionally filtered by actor or action."""
         with self._lock:
             if self.path and self.path.is_file():
-                rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").splitlines()
-                        if line.strip()]
+                rows = [json.loads(line) for line in self.path.read_text(encoding="utf-8").split("\n")
+                        if line.strip()]  # not splitlines(): names may hold U+2028
             else:
                 rows = list(self._memory)
         rows = [r for r in rows if (not actor or r.get("actor") == actor) and (not action or r.get("action") == action)]

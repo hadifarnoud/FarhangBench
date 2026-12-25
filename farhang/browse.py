@@ -78,15 +78,14 @@ def save_item(data_dir, item, original_id=None):
         if errors:
             return errors
         file = data_dir / current["_file"] if current else _seed_file_for(data_dir, item["track"])
-        line = json.dumps(item, ensure_ascii=False) + "\n"
-        lines = file.read_text(encoding="utf-8").splitlines(True) if file.exists() else []
+        line = json.dumps(item, ensure_ascii=False)
+        # Split at "\n" only, as read_items counts lines: prompts may hold U+2028, where splitlines() breaks too.
+        lines = file.read_text(encoding="utf-8").split("\n") if file.exists() else [""]
         if current:
             lines[current["_line"] - 1] = line
         else:
-            if lines and not lines[-1].endswith("\n"):
-                lines[-1] += "\n"
-            lines.append(line)
-        file.write_text("".join(lines), encoding="utf-8")
+            lines[-1:] = [lines[-1], line, ""] if lines[-1] else [line, ""]
+        file.write_text("\n".join(lines), encoding="utf-8")
     return []
 
 

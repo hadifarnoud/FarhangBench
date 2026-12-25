@@ -573,7 +573,6 @@ def http_phase(run, base, ctx, tmp):
                      ("disabling a reviewer ends their session", disable_kills_session),
                      ("progress comments are admin-only", progress_comments_admin_only),
                      ("nothing names the answer before it is given", nothing_names_the_answer),
-                     ("a damaged line and bad requests do no harm", damaged_line_and_bad_requests),
                      ("own password change keeps its session", own_password_change),
                      ("cross-origin POST refused", csrf),
                      ("queue is slim and gzipped", slim_gzipped_listing),
@@ -582,6 +581,7 @@ def http_phase(run, base, ctx, tmp):
                      ("stale and out-of-range picks are refused", stale_picks_refused),
                      ("editing an item records a revision with a diff", edit_makes_a_revision),
                      ("restart adds no duplicate revisions", revisions_survive_restart),
+                     ("a damaged line and bad requests do no harm", damaged_line_and_bad_requests),
                      ("request log has one clean line per request", request_log), ("sign out", logout)]:
         if not run.step(P, name, fn):
             return False

@@ -884,9 +884,9 @@ class ServerProperties(TempDirCase):
         cookie = self.sign_in(call, "admin", "admin-pass-1")
         items = call("GET", "/api/items", Cookie=cookie)[1]
         odd = [None, True, 0, -1, 5, 1.5, float("inf"), float("nan"), "", "x", "\ud800", [], ["x"], [[]], {}, {"a": 1}]
-        for _ in range(25):
+        for _ in range(40):
             item = rng.choice(items)["id"]
-            body = {"item_id": rng.choice([item, *odd]), "answer": rng.choice(odd), "verdict": rng.choice(["wrong", *odd]),
+            body = {"item_id": item if rng.random() < .8 else rng.choice(odd), "answer": rng.choice(odd), "verdict": rng.choice(["wrong", *odd]),
                     "flags": rng.choice([["ambiguous"], *odd]), "comment": rng.choice(["fine", *odd]),
                     "suggested_answer": rng.choice(odd), "action": rng.choice(["add", "role", *odd]), "name": rng.choice(odd),
                     "version": call("GET", f"/api/items/{item}", Cookie=cookie)[1]["version"]}
@@ -902,11 +902,11 @@ class ServerProperties(TempDirCase):
         address = ("127.0.0.1", self.port)
         head = "POST /api/login HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
         length, want = rng.choice([("999999999", 413), (str(review._MAX_BODY + 1), 413), ("-1", 400), ("many", 400)])
-        with socket.create_connection(address, timeout=60) as sock:  # refused from the header, before any body
+        with socket.create_connection(address, timeout=20) as sock:  # refused from the header, before any body
             sock.sendall(f"{head}Content-Length: {length}\r\n\r\n".encode())
             self.assertIn(str(want).encode(), sock.recv(100).split(b"\r\n")[0])
         whole = f"{head}Content-Length: 50\r\n\r\n{{}}"
-        with socket.create_connection(address, timeout=60) as sock:  # stops half way, anywhere
+        with socket.create_connection(address, timeout=20) as sock:  # stops half way, anywhere
             sock.sendall(whole[:rng.randint(1, len(whole))].encode())
             self.assertEqual(sock.recv(100), b"")
         nested = call("POST", "/api/login", None, raw="[" * 30_000)[0]

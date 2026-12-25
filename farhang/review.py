@@ -716,8 +716,11 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             if request_log is None or bare == "/healthz" or bare.startswith("/static/"):
                 return
             started = self._started if self._started is not None else time.monotonic()
-            request_log.write(request_line(self.command or "-", path, code, started, self._log_user))
-            request_log.flush()
+            try:
+                request_log.write(request_line(self.command or "-", path, code, started, self._log_user))
+                request_log.flush()
+            except (OSError, ValueError):
+                pass  # a broken log must not break the response
 
         # ---------------------------------------------------------- auth and headers
 

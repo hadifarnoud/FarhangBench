@@ -507,7 +507,8 @@ def http_phase(run, base, ctx, tmp):
             proc.terminate()
             proc.wait(timeout=TIMEOUT)
         expect(file.read_bytes() == before, "a second start must not repeat rows")
-        return f"{len(before.split(b'\n')) - 1} rows before and after"
+        rows = before.count(b"\n")
+        return f"{rows} rows before and after"
 
     def request_log():
         sara.call("/api/items?reviewer=query-must-not-be-logged")

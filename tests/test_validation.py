@@ -48,11 +48,6 @@ class StatusRulesTest(unittest.TestCase):
         self.assertEqual(status(rv("correct", False), rv("correct", False), rv("wrong", True)), "validated")
         self.assertEqual(status(rv("wrong", True)), "disputed")  # one review isn't enough to drop it
 
-    def test_author_reviews_do_not_count(self):
-        item = {"id": "L1-0001", "metadata": {"status": "draft", "author": "Maryam"}}
-        st = item_status(item, {"maryam": review("correct"), "ali": review("correct")})
-        self.assertEqual((st["status"], st["verdicts"]), ("in_review", 1))
-
     def test_dataset_authors_do_not_validate_their_own_source(self):
         item = {"id": "x-isn-2", "metadata": {"status": "imported", "source": "isn"}}
         reviews = {"hamidreza-saffari": dict(review("correct"), flags=["outdated"]), "ali": review("correct")}

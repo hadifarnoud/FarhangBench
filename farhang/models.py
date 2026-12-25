@@ -177,7 +177,8 @@ class OpenAICompatibleModel:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        for attempt in range(self.retries + 1):
+        attempt = 0
+        while True:
             body = dict(payload, stream_options={"include_usage": True}) if ask_usage else payload
             req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), headers=headers)
             try:
@@ -192,8 +193,8 @@ class OpenAICompatibleModel:
                     self.stream_usage = False  # the request only went through without stream_options
                 return (Truncated if finish == "length" else Response)(text, _openai_usage(usage))
             except urllib.error.HTTPError as exc:
-                if ask_usage and exc.code in (400, 422) and attempt < self.retries:
-                    ask_usage = False
+                if ask_usage and exc.code in (400, 422):
+                    ask_usage = False  # retry once without stream_options; not a transient error
                     continue
                 if exc.code not in (408, 409, 429) and exc.code < 500 or attempt == self.retries:
                     raise
@@ -202,6 +203,7 @@ class OpenAICompatibleModel:
                 if attempt == self.retries:
                     raise
             time.sleep(min(60, 2 ** attempt))
+            attempt += 1
 
 
 def _read_stream(resp):

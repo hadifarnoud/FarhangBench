@@ -1,7 +1,7 @@
 """The JSON Schema keywords that schema/item.schema.json uses, compiled to plain functions.
 
 Finds the same errors as the ``jsonschema`` package, in the same words and order, without needing it installed, and
-fast enough to check every item in a fraction of a second. A keyword it doesn't know is a KeyError, never ignored.
+fast enough to check every item in about a second. A keyword it doesn't know is a KeyError, never ignored.
 """
 
 import re
@@ -14,7 +14,7 @@ _TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number
 def _is(kind, value):
     if kind in ("integer", "number") and isinstance(value, bool):
         return False
-    return isinstance(value, _TYPES[kind]) and (kind != "integer" or value == int(value))
+    return isinstance(value, _TYPES[kind]) and (kind != "integer" or float(value).is_integer())
 
 
 def _rule(kind, broken, message):
@@ -38,7 +38,9 @@ def _properties(schemas, _):
                       for path, text in check(v[name])] if isinstance(v, dict) else ()
 
 
-def _no_additional_properties(_, schema):
+def _no_additional_properties(allowed, schema):
+    if allowed is not False:
+        raise ValueError("additionalProperties can only be false here")
     known = schema["properties"].keys()
 
     def check(v):

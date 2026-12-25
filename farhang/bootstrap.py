@@ -1,4 +1,4 @@
-"""Bootstrap resampling, about a hundred times faster than drawing with ``random.choice`` and equal to it bit for bit.
+"""Bootstrap resampling in bulk, equal bit for bit to drawing one score at a time with ``random.choice``.
 
 ``resampled_means(groups, n, Words(seed))`` returns what this loop does, so published intervals don't move::
 
@@ -11,6 +11,7 @@ each (0 for "draw again", else which score was drawn) with ``bytes.translate``, 
 """
 
 import random
+from statistics import mean
 
 _CHUNK = 1 << 14  # outputs generated at a time
 
@@ -20,6 +21,7 @@ class Words:
     the same seed, and the outputs are generated once."""
 
     def __init__(self, seed=0):
+        self.seed = seed
         self._rng, self._top, self._second = random.Random(seed), bytearray(), bytearray()
 
     def window(self, start, count):
@@ -39,8 +41,6 @@ class _Group:
         self.scale = max(d for _, d in ratios)  # a power of two, so sums of the scaled scores are exact integers
         scaled = [n * (self.scale // d) for n, d in ratios]
         self.levels = sorted(set(scaled))
-        if bits > 16 or len(self.levels) > 255:
-            raise ValueError("resampling handles up to 65,535 scores with up to 255 distinct values")
         code = {level: k for k, level in enumerate(self.levels, 1)}
         codes = [code[s] for s in scaled] + [0] * ((1 << bits) - self.size)
         # An index is the top byte (or its top ``bits`` bits) followed by ``low`` bits of the second byte.
@@ -71,6 +71,10 @@ class _Group:
 
 def resampled_means(groups, n, words):
     """``n`` rows, each with the mean of one resample of every group (see the module docstring)."""
+    groups = list(groups)
+    if any(len(g) > 65_535 or len(set(g)) > 255 for g in groups):  # more than two bytes can index, or one can code
+        rng = random.Random(words.seed)
+        return [[mean(rng.choice(g) for _ in g) for g in groups] for _ in range(n)]
     groups = [_Group(g) for g in groups]
     rows, position = [], 0
     count = 16 * sum(1 << g.size.bit_length() for g in groups)  # outputs for about 16 rows

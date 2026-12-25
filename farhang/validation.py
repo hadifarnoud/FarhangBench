@@ -128,6 +128,10 @@ def authors_of(item):
 
 def item_status(item, reviews):
     """Status summary for one item given ``{reviewer: review}`` for its current version."""
+    if not reviews:
+        retired = item.get("metadata", {}).get("status") == "retired"
+        return {"status": "retired" if retired else "unreviewed", "verdicts": 0, "agree": 0, "human_accuracy": None,
+                "flags": [], "reviewers": []}
     authors = authors_of(item)
     all_flags = {f for r in reviews.values() for f in r.get("flags", [])}
     reviews = {name: r for name, r in reviews.items() if name not in authors}
@@ -157,4 +161,6 @@ def item_status(item, reviews):
 def statuses(items, reviews_dir=REVIEWS_DIR, records=None):
     """{item_id: status summary} for every item, against the reviews of its current content."""
     merged = merge_reviews(load_records(reviews_dir) if records is None else records)
-    return {it["id"]: item_status(it, merged.get((it["id"], content_hash(it)), {})) for it in items}
+    reviewed = {item_id for item_id, _ in merged}  # only these need the slow content hash
+    return {it["id"]: item_status(it, merged.get((it["id"], content_hash(it)), {}) if it["id"] in reviewed else {})
+            for it in items}

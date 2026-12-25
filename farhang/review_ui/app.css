@@ -736,3 +736,14 @@ tr.is-disabled td { color: var(--text-3); }
   .steps .sep { width: 8px; }
   .auth-card { padding: 26px 20px 22px; }
 }
+
+/* item revisions (admin) */
+.revision { padding: 14px 16px; border-bottom: 1px solid var(--border); }
+.revision:last-child { border-bottom: 0; }
+.revision .line1 { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.revision p { margin: 6px 0 0; }
+.revision .table { margin-top: 8px; }
+.revision td { overflow-wrap: anywhere; vertical-align: top; }
+.rev-before { color: var(--bad); }
+.rev-after { color: var(--ok); }
+.rev-list { margin: 0; padding-inline-start: 1.4em; }

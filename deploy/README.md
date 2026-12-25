@@ -85,10 +85,11 @@ Then `python -m farhang review --summary` and `python -m farhang report` use the
 ## Design notes
 
 - **One replica, `Recreate` strategy.** Reviews are appended to files and accounts rewritten atomically under an in-process lock, on a ReadWriteOnce volume. Don't scale it out.
-- **Back up the whole volume**, not only the reviews: it holds `accounts.json` (reviewer accounts, password hashes only), `sessions.json` (hashed sign-in tokens), `peeks.json` and `audit.jsonl`. The zip download from the Progress tab contains reviews only.
+- **Back up the whole volume**, not only the reviews: it holds `accounts.json` (reviewer accounts, password hashes only), `sessions.json` (hashed sign-in tokens), `peeks.json`, `audit.jsonl` and `revisions.jsonl` (every item version the server has seen, keys included). The zip download from the Progress tab contains reviews only.
 - **Security.**
   - The pod runs as UID 10001 with a read-only root filesystem and all capabilities dropped. The namespace enforces the `restricted` Pod Security standard.
   - Sign-in is a cookie session from the in-page form (`fb_session`, `Secure`, `HttpOnly`, `SameSite=Strict`); HTTP Basic auth remains for scripts. Serve it over HTTPS only (the Ingress redirects HTTP).
   - The answer key of an item is sent only after the signed-in reviewer has submitted a blind answer to it — except in the admin audit view, which records and audits the "peek" and then refuses that admin's blind answer.
 - **Health.** `/healthz` needs no sign-in, and both probes use it.
-- **Resources.** The pod uses about 50 MiB and handles a request in about 0.3 s, because it reloads all 8,739 items so that a new image's data is always current. The requests and limits leave plenty of room.
+- **Resources.** The pod uses about 110 MiB: it keeps all 8,739 items in memory and reloads them only when the data files change. Building a reviewer's queue takes about 0.3 s of CPU. The requests and limits leave plenty of room.
+- **Logs.** One line per request on stdout: time, method, path without its query string, status, milliseconds and the signed-in name. Health checks and static files are left out.

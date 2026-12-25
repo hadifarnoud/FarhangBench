@@ -1,0 +1,107 @@
+Code under test: 7e3b5fac89c3a522beb32371a6837a35162ab209 (the commit after it adds only this file).
+
+Repeat with (Playwright installed as described in tests/e2e_review.py):
+
+  FARHANG_E2E_PLAYWRIGHT=<playwright dir> python3 -u tests/e2e_review.py
+  python3 tools/bench_listing.py                     # this branch
+  python3 tools/bench_listing.py --repo <base tree>  # git archive a4f1cd6 | tar -x -C <base tree>
+  python3 -m unittest discover -s tests -t .
+
+Run on a shared 4-core machine at load average 55-78, so CPU time is reported and wall times mean nothing.
+
+== e2e_review.py (started 2026-12-25T01:09:27.725944+00:00), ok=True
+server at http://127.0.0.1:36467 (state in /tmp/farhang-e2e-zwvkhp4r)
+HTTP:
+  ok    unauthenticated requests
+  ok    failed sign-in
+  ok    rate limit 429
+  ok    admin sign-in sets a cookie
+  ok    Basic auth is rate-limited and audited
+  ok    admin creates a reviewer (one-time password)
+  ok    lockout is scoped to name and IP
+  ok    reviewer must choose a password
+  ok    review flow: blind, key, verdict
+  ok    admin activity shows it
+  ok    reviewer stats
+  ok    activity feed hides answers until a peek
+  ok    admin item audit records a peek
+  ok    disabling a reviewer ends their session
+  ok    progress comments are admin-only
+  ok    own password change keeps its session
+  ok    cross-origin POST refused
+  ok    queue is slim and gzipped
+  ok    options are shuffled, judgment scales are not
+  ok    two reviewers, two orders, one stored index
+  ok    stale and out-of-range picks are refused
+  ok    editing an item records a revision with a diff
+  ok    restart adds no duplicate revisions
+  ok    request log has one clean line per request
+  ok    sign out
+browser (Playwright from <playwright dir>; local-mode server at http://127.0.0.1:60491):
+  ok    sign-in page loads without a Basic-auth popup
+  ok    wrong password shows an error
+  ok    admin signs in
+  ok    admin menu
+  ok    People: create a user, one-time password shown once
+  ok    Activity feed
+  ok    Reviewers table and reviewer page
+  ok    Items explorer
+  ok    Item audit asks before showing the key, then shows every review
+  ok    Item audit lists revisions with a field diff
+  ok    Audit log shows the peek
+  ok    Progress
+  ok    user menu and sign out
+  ok    new reviewer signs in and must choose a password
+  ok    review an item blind with the keyboard
+  ok    judge the key: verdict, flag, comment, auto-advance
+  ok    keyboard shortcut help
+  ok    My work lists the review
+  ok    change password page
+  ok    reviewer can't open admin pages
+  ok    sign out
+  ok    an edited item is marked changed since your review
+  ok    local mode: no sign-in, name in the top bar
+  ok    no console errors or CSP violations
+
+PASS: 49 passed, 0 failed; 112 screenshots
+artifacts: artifacts/e2e-review/20261225-010851
+
+== what the HTTP steps measured
+  unauthenticated requests: 401 JSON, no WWW-Authenticate, CSP on the page
+  rate limit 429: 429 after 5 failures, retry_after=827s
+  Basic auth is rate-limited and audited: 5x 401 then 429 JSON for Basic auth, login_failed audited, no WWW-Authenticate
+  lockout is scoped to name and IP: lockout keyed on (name, ip), not the name alone — no account-wide lockout
+  review flow: blind, key, verdict: blind → key → verdict on L1-0001
+  activity feed hides answers until a peek: other reviewers' answers hidden on L1-0001 until the recorded peek
+  admin item audit records a peek: peek on L1-0002 recorded and audited; admin's blind answer refused
+  progress comments are admin-only: 2 open problems; comments only in the admin response
+  own password change keeps its session: current session fingerprint refreshed; the other session's stale fingerprint was rejected
+  queue is slim and gzipped: 8739 rows: 2,759,795 bytes raw, 213,574 gzipped
+  options are shuffled, judgment scales are not: correct option position over 160 native MCQ: stored [158, 2, 0, 0, 0], shown to sara [36, 46, 36, 42, 0]
+  two reviewers, two orders, one stored index: L3-0001: sara picked shown position 2, admin 3; both stored index 0 (orders [2, 3, 0, 1] and [1, 2, 3, 0])
+  stale and out-of-range picks are refused: 409 without a current version, 400 for a position that doesn't exist, nothing written
+  editing an item records a revision with a diff: L3-0001: v2 changed ['metadata.variation_note', 'prompt'], 3 old records labelled v1
+  restart adds no duplicate revisions: 8740 rows before and after
+  request log has one clean line per request: 2026-12-25T01:30:41Z GET /api/items 200 9315ms sara
+
+== /api/items: CPU time and bytes
+Limiter: one core of Python. Before, every request parsed and hashed all 8,739 items; after, what remains is the
+per-item status and author checks, plus JSON and gzip. A non-200 response fails the script.
+An earlier session on the same box agreed: before 2.03 s warm (n=7), after 0.30 s warm (n=7).
+
+before (a4f1cd6; it never gzipped, so both rows are the full body)
+cold request (first after start): 2.065 s CPU
+warm, no Accept-Encoding: median 1.960 s CPU (min 1.829, max 2.139, n=5); 6,692,595 bytes on the wire, Content-Encoding=None
+warm, Accept-Encoding: gzip: median 2.054 s CPU (min 2.003, max 2.331, n=5); 6,692,595 bytes on the wire, Content-Encoding=None
+body: 6,692,595 bytes raw; 791,572 bytes if gzipped at level 6
+
+after
+cold request (first after start): 1.538 s CPU
+warm, no Accept-Encoding: median 0.324 s CPU (min 0.292, max 0.335, n=7); 2,759,584 bytes on the wire, Content-Encoding=None
+warm, Accept-Encoding: gzip: median 0.389 s CPU (min 0.352, max 0.526, n=7); 213,439 bytes on the wire, Content-Encoding=gzip
+body: 2,759,584 bytes raw; 213,439 bytes if gzipped at level 6
+
+== unit tests
+Ran 86 tests in 1394.483s
+
+OK (skipped=1)

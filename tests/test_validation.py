@@ -122,6 +122,13 @@ class ReviewServerTest(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read())
 
+    def blind(self, who, stored_index):
+        """Pick the option stored at ``stored_index``, wherever this reviewer's page shows it."""
+        view = self.call(f"/api/items/{self.item['id']}?reviewer={who.lower()}")[1]
+        shown = view["options"].index(self.item["options"][stored_index])
+        return self.call("/api/blind", {"reviewer": who, "item_id": self.item["id"], "answer": shown,
+                                        "version": view["version"]})
+
     def test_blind_then_verdict(self):
         code, items = self.call("/api/items?reviewer=Ali")
         self.assertEqual(code, 200)
@@ -133,17 +140,19 @@ class ReviewServerTest(unittest.TestCase):
         self.assertEqual(self.call("/api/verdict", {"reviewer": "ali", "item_id": self.item["id"], "verdict": "correct"})[0], 403)
 
         gold = self.item["answer"]["index"]
-        code, key = self.call("/api/blind", {"reviewer": "Ali", "item_id": self.item["id"], "answer": (gold + 1) % 4})
-        self.assertEqual((code, key["answer"]["index"], key["review"]["blind_correct"]), (200, gold, False))
+        code, key = self.blind("Ali", (gold + 1) % 4)
+        options = self.call(f"/api/items/{self.item['id']}?reviewer=ali")[1]["options"]
+        self.assertEqual((code, options[key["answer"]["index"]], key["review"]["blind_correct"]),
+                         (200, self.item["options"][gold], False))
         # A second blind answer after seeing the key does not replace the first.
-        self.call("/api/blind", {"reviewer": "ali", "item_id": self.item["id"], "answer": gold})
+        self.blind("ali", gold)
         self.assertFalse(self.call(f"/api/key?reviewer=ali&id={self.item['id']}")[1]["review"]["blind_correct"])
 
         code, _ = self.call("/api/verdict", {"reviewer": "ali", "item_id": self.item["id"], "verdict": "correct",
                                              "flags": ["ambiguous"], "comment": " see Dehkhoda "})
         self.assertEqual(code, 200)
         self.assertEqual(self.call("/api/verdict", {"reviewer": "ali", "item_id": self.item["id"], "verdict": "maybe"})[0], 400)
-        self.call("/api/blind", {"reviewer": "sara", "item_id": self.item["id"], "answer": gold})
+        self.blind("sara", gold)
         self.call("/api/verdict", {"reviewer": "sara", "item_id": self.item["id"], "verdict": "correct"})
 
         st = statuses([self.item], self.reviews)[self.item["id"]]
@@ -156,8 +165,9 @@ class ReviewServerTest(unittest.TestCase):
         self.assertEqual([p["id"] for p in progress["problems"]], [self.item["id"]])  # flagged
 
     def test_editing_an_item_resets_its_reviews(self):
+        version = self.call(f"/api/items/{self.item['id']}?reviewer=a")[1]["version"]
         for who in ("a", "b"):
-            self.call("/api/blind", {"reviewer": who, "item_id": self.item["id"], "answer": 0})
+            self.call("/api/blind", {"reviewer": who, "item_id": self.item["id"], "answer": None, "version": version})
             self.call("/api/verdict", {"reviewer": who, "item_id": self.item["id"], "verdict": "correct"})
         self.assertEqual(statuses([self.item], self.reviews)[self.item["id"]]["status"], "validated")
         edited = dict(self.item, prompt=self.item["prompt"] + " ")

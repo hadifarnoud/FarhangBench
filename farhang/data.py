@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 
+from .schema import compile_schema
+
 ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = ROOT / "schema" / "item.schema.json"
 CANARY_KEY = "_canary"
@@ -72,25 +74,12 @@ def _semantic_errors(item):
 
 def validate_items(items):
     """Return a list of human-readable validation errors (empty if all items are valid)."""
-    errors = []
-    try:
-        import jsonschema
-        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
-        validator = jsonschema.Draft202012Validator(schema)
-    except ImportError:
-        validator = None
-    seen = set()
+    errors, seen = [], set()
+    schema_errors = compile_schema(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
     for item in items:
         where = f"{item.get('id', '?')} ({item.get('_source', '?')})"
         clean = {k: v for k, v in item.items() if not k.startswith("_")}
-        if validator is not None:
-            for err in validator.iter_errors(clean):
-                path = "/".join(str(p) for p in err.absolute_path)
-                errors.append(f"{where}: schema: {path}: {err.message}")
-        else:
-            for key in ("id", "track", "task", "format", "lang", "prompt", "metadata"):
-                if key not in clean:
-                    errors.append(f"{where}: missing {key}")
+        errors += [f"{where}: schema: {'/'.join(map(str, path))}: {text}" for path, text in schema_errors(clean)]
         if item.get("id") in seen:
             errors.append(f"{where}: duplicate id")
         seen.add(item.get("id"))

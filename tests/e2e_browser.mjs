@@ -25,7 +25,7 @@ const page = await context.newPage();
 page.on("console", msg => {
   const text = msg.text(), type = msg.type();
   consoleLog.push({ type, text, url: page.url() });
-  const http = /Failed to load resource: the server responded with a status of (401|403|429)/.test(text);
+  const http = /Failed to load resource: (the server responded with a status of (401|403|404|429|500|503)|net::ERR_FAILED)/.test(text);
   if (type === "error" && !(http && expectHttpErrors > 0)) problems.push({ type, text, url: page.url() });
   if (type === "warning" && /Content.Security.Policy/i.test(text)) problems.push({ type, text, url: page.url() });
 });
@@ -75,6 +75,18 @@ async function snap(name, again) {
 }
 // Menus close on resize, and on a loaded machine that event can arrive late: let it fire before reopening one.
 const resized = () => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+// The queue's header has to count what the server lists: done, answered but not judged, and to do.
+async function checkQueueCounts() {
+  const [shown, want] = await page.evaluate(async () => {
+    const live = (await (await fetch("/api/items")).json()).filter(it => it.source === "farhangbench");
+    const open = live.filter(it => !it.my_verdict && !it.peeked && it.status !== "retired" && it.status !== "outdated");
+    const n = k => k.toLocaleString("en-US");
+    return [document.querySelector("#queue-meta").textContent, `${n(live.filter(it => it.my_verdict).length)} done · `
+      + `${n(open.filter(it => it.answered).length)} answered · ${n(open.filter(it => !it.answered).length)} to do`];
+  });
+  expect(shown.includes(want), `queue header "${shown}" should say "${want}"`);
+  return want;
+}
 const go = async hash => { await page.evaluate(h => { location.hash = h; }, hash); };
 const settle = () => page.waitForLoadState("networkidle").catch(() => {});
 
@@ -110,6 +122,25 @@ try {
     await snap("03-review-start");
   });
 
+  await step("an item that fails to load, in any way, stays in its pane and can be retried", async () => {
+    expectHttpErrors++;
+    const ways = [404, 500, 503, "dropped"];
+    for (const [k, way] of ways.entries()) {
+      await page.route("**/api/items/*", route => way === "dropped" ? route.abort()
+        : route.fulfill({ status: way, contentType: "application/json", body: '{"error":"planned failure"}' }));
+      await page.locator("#queue-list .qrow").nth(k).click();
+      await page.waitForSelector(".card.empty [data-act=retry]");
+      expect(await page.locator("#queue-list .qrow").count() > 0, `the queue is still there after ${way}`);
+      await page.unroute("**/api/items/*");
+      await page.click(".card.empty [data-act=retry]");
+      await page.waitForSelector("#idk-btn");
+    }
+    await go("#/review");
+    await page.waitForSelector("#start-btn");
+    expectHttpErrors--;
+    return ways.join(", ");
+  });
+
   await step("admin menu", async () => {
     const open = async () => {
       if (!(await page.isVisible(".menu:not([hidden]) a[href='#/admin/people']"))) await page.click("#admin-menu-btn");
@@ -140,6 +171,14 @@ try {
     await page.click("[data-copy=otp]");
     await page.waitForSelector(".toast");
     await snap("12-people-one-time-password");
+    await page.waitForSelector(".toast", { state: "detached" });  // closes on its own
+    await page.click("[data-copy=otp]");
+    await page.waitForSelector(".toast");
+    expect(await page.evaluate(() => {
+      const toast = document.querySelector(".toast");
+      toast.querySelector(".t-close").click();
+      return toast.classList.contains("leaving");
+    }), "the toast closes on click");
     await page.click("dialog button[value=done]");
     await page.waitForSelector(`tr[data-user="${cfg.newUser}"]`);
     expect((await page.textContent(`tr[data-user="${cfg.newUser}"]`)).includes("awaiting first sign-in"), "new user status");
@@ -261,6 +300,7 @@ try {
     expect(await page.textContent(".option.is-key .opt-text") === cfg.browserKey, "the key is on the right option");
     const mine = page.locator(".option", { hasText: "Your answer" }).locator(".opt-text");
     expect(await mine.textContent() === picked, "'Your answer' is on the option picked");
+    return checkQueueCounts();
   });
 
   await step("judge the key: verdict, flag, comment, auto-advance", async () => {
@@ -277,6 +317,7 @@ try {
     await page.waitForFunction(u => location.href !== u, firstUrl);
     await page.waitForSelector(".option[data-act=pick], #ans");
     expect(!page.url().endsWith(encodeURIComponent(cfg.browserItem)), "moved to the next item");
+    await checkQueueCounts();
     return `advanced to ${decodeURIComponent(page.url().split("#/review/")[1] || "")}`;
   });
 

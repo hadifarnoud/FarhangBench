@@ -25,6 +25,7 @@ reviewed too, as an audit.
 """
 
 import base64
+import functools
 import gzip
 import hashlib
 import hmac
@@ -49,7 +50,7 @@ from .data import ROOT, iter_files, load_items
 from .revisions import Revisions, diff
 from .runner import gold_summary
 from .taxonomy import NATIVE_SOURCE, TASKS, TRACKS
-from .weights import review_required_sources
+from .weights import SOURCES_PATH, review_required_sources
 from .validation import (FLAGS, REVIEWS_DIR, VERDICTS, append_record, authors_of, blind_correct, content_hash,
                          item_status, load_records, merge_reviews, reviewer_slug)
 
@@ -82,6 +83,7 @@ class Peeks:
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._peeks = {}
+        self.added = 0  # since the server started; tells cached views that something changed
         if self.path and self.path.is_file():
             try:
                 self._peeks = json.loads(self.path.read_text(encoding="utf-8"))
@@ -108,6 +110,7 @@ class Peeks:
             if key in seen:
                 return False
             seen.append(key)
+            self.added += 1
             self._save()
             return True
 
@@ -180,6 +183,7 @@ _BLIND_KEYS = ("id", "track", "task", "format", "lang", "context", "prompt", "op
 _VERSION_KEY = secrets.token_bytes(32)  # per process, see item_version
 _PREVIEW_CHARS = 160  # of the prompt, in the queue listing
 _GZIP_MIN_BYTES = 1024
+_MAX_VIEWS = 64  # kept at a time (see _until_changed); names in local mode are free text, so there's no other bound
 _GZIP_TYPES = ("application/json", "text/")
 
 
@@ -244,6 +248,19 @@ def accepts_gzip(accept_encoding):
     return False
 
 
+def _to_json(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def _packed(data, ctype, gzip_accepted):
+    """(bytes to send, headers about them): compressed when that is worth it and the client can read it."""
+    if len(data) <= _GZIP_MIN_BYTES or not ctype.startswith(_GZIP_TYPES):
+        return data, []
+    if not gzip_accepted:
+        return data, [("Vary", "Accept-Encoding")]
+    return gzip.compress(data, compresslevel=6, mtime=0), [("Vary", "Accept-Encoding"), ("Content-Encoding", "gzip")]
+
+
 def request_line(method, path, status, started, user):
     """One log line. The path comes without its query string; control characters and spaces in anything the client
     chose are escaped, so a request can't forge a second line."""
@@ -273,6 +290,9 @@ class _Index(NamedTuple):
     signature: tuple
     items: dict  # id -> item
     hashes: dict  # id -> content_hash of that item
+    gated: set  # sources that count only once reviewed
+    queue: list  # (row, item, hash, who may not validate it) in queue order; the row is what the listing shows of an
+    # item nobody has touched
 
 
 class _Reviews(NamedTuple):
@@ -281,6 +301,25 @@ class _Reviews(NamedTuple):
     signature: tuple
     records: list
     merged: dict  # see merge_reviews
+
+
+def _until_changed(view):
+    """Keep what ``view(store, ...)`` returns until an item, a review, a peek or the source configuration changes.
+    Requests share the result, so nothing may mutate it."""
+    @functools.wraps(view)
+    def cached(store, *args, **kwargs):
+        index, reviews, peeks = store.index(), store.reviews(), store.peeks.added if store.peeks else 0
+        with store._views_lock:
+            known_index, known_reviews, known_peeks, views = store._views
+            if index is not known_index or reviews is not known_reviews or peeks != known_peeks \
+                    or len(views) >= _MAX_VIEWS:
+                views = {}
+                store._views = index, reviews, peeks, views
+        key = (view.__name__, args, *kwargs.items())
+        if key not in views:
+            views[key] = view(store, *args, **kwargs)
+        return views[key]
+    return cached
 
 
 def _signature(files):
@@ -295,6 +334,12 @@ def _signature(files):
     return tuple(out)
 
 
+def _queue_row(item, gated):
+    row = {k: item[k] for k in ("id", "track", "task", "format", "lang")}
+    row.update(source=source_of(item), status=item_status(item, {})["status"], prompt=preview(item["prompt"]))
+    return {**row, "gated": True} if row["source"] in gated else row
+
+
 class ReviewStore:
     """Items plus reviews, cached until their files change, so edits made in ``farhang browse`` show up on the next
     request. ``peeks`` holds the admins who saw an item's key in the audit view (see ``Peeks``), whose blind answers
@@ -305,16 +350,21 @@ class ReviewStore:
         self.revisions = revisions or Revisions()
         self._index, self._index_lock = None, threading.Lock()
         self._reviews, self._reviews_lock = None, threading.Lock()
+        self._views, self._views_lock = (None, None, 0, {}), threading.Lock()  # see _until_changed
 
     def index(self):
         """The current ``_Index``, rebuilt only when the data files changed."""
         with self._index_lock:  # one build at a time; the other requests wait for it
-            signature = _signature(iter_files(self.data_dir))
+            signature = _signature([*iter_files(self.data_dir), SOURCES_PATH])
             if self._index is None or self._index.signature != signature:
                 items = {i["id"]: i for i in load_items(self.data_dir)}
                 hashes = {k: content_hash(v) for k, v in items.items()}
                 self.revisions.record(items, hashes)
-                self._index = _Index(signature, items, hashes)
+                gated, order = review_required_sources(), {t: i for i, t in enumerate(TASKS)}
+                queue = [(_queue_row(it, gated), it, hashes[it["id"]], authors_of(it)) for it in items.values()]
+                queue.sort(key=lambda entry: (entry[0]["source"] != NATIVE_SOURCE,
+                                              order.get(entry[0]["task"], len(order)), entry[0]["id"]))
+                self._index = _Index(signature, items, hashes, gated, queue)
             return self._index
 
     def reviews(self):
@@ -343,37 +393,33 @@ class ReviewStore:
     def _peeked(self, reviewer, item_id, item_hash):
         return bool(self.peeks) and self.peeks.has(reviewer, f"{item_id}@{item_hash}")
 
+    @_until_changed
     def listing(self, reviewer):
         """The reviewer's queue: just what the list needs. Empty and false fields are left out; ``item`` returns
         the rest of one item."""
-        index, cached, gated = self.index(), self.reviews(), review_required_sources()
-        merged, out = cached.merged, []
+        cached, out = self.reviews(), []
         worked_on = {}  # item_id -> when this reviewer last recorded anything on any version of it
         for rec in cached.records:
             if rec["reviewer"] == reviewer:
                 worked_on[rec["item_id"]] = max(rec.get("time", ""), worked_on.get(rec["item_id"], ""))
-        for it in index.items.values():
-            item_hash = index.hashes[it["id"]]
-            reviews = merged.get((it["id"], item_hash), {})
-            mine = reviews.get(reviewer, {})
+        for row, it, item_hash, authors in self.index().queue:
+            reviews = cached.merged.get((it["id"], item_hash), {})
+            peeked = self._peeked(reviewer, it["id"], item_hash)
+            if not reviews and not peeked and it["id"] not in worked_on and reviewer not in authors:
+                out.append(row)
+                continue
             if it["metadata"].get("author") and reviewer_slug(it["metadata"]["author"]) == reviewer:
                 continue  # authors don't validate their own items
-            own_source = reviewer in authors_of(it)  # a dataset's authors may review it, but their verdict won't count
-            st = item_status(it, reviews)
+            mine, st = reviews.get(reviewer, {}), item_status(it, reviews)
             changed = not mine and it["id"] in worked_on  # their review was of an older version
-            row = {"id": it["id"], "track": it["track"], "task": it["task"], "format": it["format"],
-                   "lang": it["lang"], "source": source_of(it), "status": st["status"],
-                   "prompt": preview(it["prompt"])}
-            optional = {"verdicts": st["verdicts"], "gated": source_of(it) in gated, "answered": "blind_answer" in mine,
+            optional = {"verdicts": st["verdicts"], "answered": "blind_answer" in mine,
                         "my_verdict": mine.get("verdict"), "my_flags": mine.get("flags"),
                         "my_time": worked_on[it["id"]] if changed else
                         max(mine.get("blind_time", ""), mine.get("verdict_time", "")),
-                        "changed": changed,
-                        "peeked": self._peeked(reviewer, it["id"], item_hash), "own_source": own_source}
-            row.update((k, v) for k, v in optional.items() if v)
-            out.append(row)
-        order = {t: i for i, t in enumerate(TASKS)}
-        out.sort(key=lambda it: (it["source"] != NATIVE_SOURCE, order.get(it["task"], len(order)), it["id"]))
+                        "changed": changed, "peeked": peeked,
+                        # a dataset's authors may review it, but their verdict won't count
+                        "own_source": reviewer in authors}
+            out.append({**row, "status": st["status"], **{k: v for k, v in optional.items() if v}})
         return out
 
     def item(self, reviewer, item_id):
@@ -438,6 +484,7 @@ class ReviewStore:
                           "comment": comment.strip(), "suggested_answer": suggested_answer.strip()})
         return self.reveal(reviewer, item_id)
 
+    @_until_changed
     def progress(self, admin=False):
         """Status counts by track and task for native items, by source for the rest, plus open problems.
         Reviewer ``comments`` (with comments and suggested answers) only go to admins — other reviewers
@@ -468,8 +515,7 @@ class ReviewStore:
                                             "suggested_answer": r.get("suggested_answer", "")}
                                            for r in reviews.values() if r.get("verdict")]
                 problems.append(problem)
-        gated = review_required_sources()
-        table = [{"group": g, **dict(c), "review_required": g.removeprefix("source:") in gated, "human_accuracy": (sum(accuracy[g]) / len(accuracy[g])) if accuracy[g] else None,
+        table = [{"group": g, **dict(c), "review_required": g.removeprefix("source:") in index.gated, "human_accuracy": (sum(accuracy[g]) / len(accuracy[g])) if accuracy[g] else None,
                   "blind_answers": len(accuracy[g])} for g, c in rows.items()]
         order = list(TASKS)
         table.sort(key=lambda r: (r["group"].startswith("source:"), order.index(r["group"]) if r["group"] in order else 0,
@@ -505,6 +551,7 @@ def export_zip(reviews_dir):
 # did and the current state of an item, without touching the review files.
 
 
+@_until_changed
 def _activity_rows(store, viewer=""):
     """Every review record, newest first, with item context and whether it's about the item's current version.
     Rows about the item's CURRENT version hide other reviewers' blind ``answer``/``correct`` and their
@@ -577,6 +624,7 @@ def _reviewer_rows(store, accounts):
     return rows
 
 
+@_until_changed
 def _item_rows(store, viewer=""):
     """One admin row per item: status summary plus review counts (see /api/admin/items). ``my_answered`` and
     ``peeked`` say whether ``viewer`` (the admin asking) already answered blind or saw the key, so the page knows
@@ -603,6 +651,11 @@ def _item_rows(store, viewer=""):
     rows.sort(key=lambda r: r["last_activity"] or "", reverse=True)  # stable; disputed stays on top below
     rows.sort(key=lambda r: r["status"] != "disputed")
     return rows
+
+
+@_until_changed
+def _packed_listing(store, reviewer, gzip_accepted):
+    return _packed(_to_json(store.listing(reviewer)), "application/json", gzip_accepted)
 
 
 def _me_stats(store, accounts, reviewer):
@@ -812,13 +865,15 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
         def _cookie_headers(self, token=None):
             return [("Set-Cookie", self._cookie_value(token))]
 
+        def _accepts_gzip(self):
+            return accepts_gzip(self.headers.get("Accept-Encoding"))
+
         def _send(self, code, body, ctype="application/json; charset=utf-8", extra=(), cache="no-store"):
-            data = body if isinstance(body, bytes) else body.encode("utf-8")
-            if len(data) > _GZIP_MIN_BYTES and ctype.startswith(_GZIP_TYPES):
-                extra = [*extra, ("Vary", "Accept-Encoding")]
-                if accepts_gzip(self.headers.get("Accept-Encoding")):
-                    data = gzip.compress(data, compresslevel=6, mtime=0)
-                    extra.append(("Content-Encoding", "gzip"))
+            """``body`` is text, bytes, or what ``_packed`` returned."""
+            if not isinstance(body, tuple):
+                body = _packed(body if isinstance(body, bytes) else body.encode("utf-8"), ctype, self._accepts_gzip())
+            data, about = body
+            extra = [*extra, *about]
             # A sliding expiry the cookie hasn't heard about yet: re-send it with the remaining seconds.
             renewed = getattr(self, "_renew_cookie", None)
             if renewed and renewed[0]:
@@ -834,7 +889,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             self.wfile.write(data)
 
         def _json(self, code, obj, extra=()):
-            self._send(code, json.dumps(obj, ensure_ascii=False, separators=(",", ":")), extra=extra)
+            self._send(code, _to_json(obj), extra=extra)
 
         def _admin_ok(self, user):
             """Local mode treats everyone as an admin; with accounts it takes the admin role."""
@@ -981,7 +1036,7 @@ def make_handler(store, accounts=None, sessions=None, audit=None, secure_cookies
             if url.path == "/api/items":
                 if not reviewer:
                     return self._json(400, {"error": "reviewer name required"})
-                return self._json(200, store.listing(reviewer))
+                return self._send(200, _packed_listing(store, reviewer, self._accepts_gzip()))
             if url.path.startswith("/api/items/"):
                 if not reviewer:
                     return self._json(400, {"error": "reviewer name required"})

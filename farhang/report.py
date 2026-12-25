@@ -17,10 +17,10 @@ so re-rendering an old results file picks up items validated since.
 """
 
 import math
-import random
 from collections import Counter, defaultdict
 from statistics import mean
 
+from .bootstrap import Words, resampled_means
 from .data import ROOT, load_items
 from .taxonomy import NATIVE_SOURCE, TASKS, TRACKS
 from .validation import REVIEWS_DIR, statuses
@@ -48,10 +48,9 @@ def current_statuses(data_dir=DEFAULT_DATA, reviews_dir=REVIEWS_DIR):
     return {k: v["status"] for k, v in statuses(load_items(data_dir), reviews_dir).items()}
 
 
-def scope_of(record, status_map, gated=None):
+def scope_of(record, status_map, gated):
     """'core', 'provisional', 'reference', 'awaiting_review' (a review-required source not validated yet),
     or None for retired and outdated items."""
-    gated = review_required_sources() if gated is None else gated
     status = status_map.get(record["id"], record["metadata"].get("status"))
     if status in DROPPED:
         return None
@@ -62,6 +61,7 @@ def scope_of(record, status_map, gated=None):
 
 def split(records, status_map=None, gated=None):
     status_map = current_statuses() if status_map is None else status_map
+    gated = review_required_sources() if gated is None else gated
     parts = {s: [] for s in SCOPES + ("awaiting_review",)}
     for r in records:
         scope = scope_of(r, status_map, gated)
@@ -77,33 +77,35 @@ def headline(records, weights=None):
     for r in _scored(records):
         by_task[r["task"]].append(r["score"])
     task_scores = {t: mean(v) for t, v in by_task.items()}
+    return (*_combine(task_scores, weights), task_scores)
+
+
+def _combine(task_scores, weights):
+    """(overall score, {track: score}) from the mean score of each task."""
     by_track = defaultdict(list)
     for task, score in task_scores.items():
         by_track[task[0]].append((score, weights.task(task)))
     track_scores = {k: weighted_mean(v) for k, v in by_track.items()}
     overall = (100 * weighted_mean([(s, weights.track(k)) for k, s in track_scores.items()])
                if track_scores else float("nan"))
-    return overall, track_scores, task_scores
+    return overall, track_scores
 
 
-def bootstrap_ci(records, n=1000, seed=0, alpha=0.05, weights=None):
-    """Percentile CI for ``headline``, resampling items within each task."""
-    rng = random.Random(seed)
-    weights = weights or Weights.load()
-    by_task = defaultdict(list)
-    for r in _scored(records):
-        by_task[r["task"]].append(r)
-    if not by_task:
-        return float("nan"), float("nan")
-    samples = sorted(headline([rng.choice(rs) for rs in by_task.values() for _ in rs], weights)[0]
-                     for _ in range(n))
+def _percentiles(samples, alpha=0.05):
+    samples, n = sorted(samples), len(samples)
     return samples[int(n * alpha / 2)], samples[int(n * (1 - alpha / 2)) - 1]
 
 
-def _mean_ci(values, n=1000, seed=0, alpha=0.05):
-    rng = random.Random(seed)
-    samples = sorted(mean(rng.choice(values) for _ in values) for _ in range(n))
-    return 100 * samples[int(n * alpha / 2)], 100 * samples[int(n * (1 - alpha / 2)) - 1]
+def bootstrap_ci(records, n=1000, seed=0, weights=None):
+    """Percentile CI for ``headline``, resampling items within each task."""
+    weights = weights or Weights.load()
+    by_task = defaultdict(list)
+    for r in _scored(records):
+        by_task[r["task"]].append(r["score"])
+    if not by_task:
+        return float("nan"), float("nan")
+    return _percentiles([_combine(dict(zip(by_task, means)), weights)[0]
+                         for means in resampled_means(by_task.values(), n, Words(seed))])
 
 
 def source_table(records, n_boot=1000):
@@ -111,12 +113,12 @@ def source_table(records, n_boot=1000):
     by_source = defaultdict(list)
     for r in _scored(records):
         by_source[source_of(r)].append(r["score"])
-    notes = source_notes()
+    notes, words = source_notes(), Words()  # every source is resampled with the same seed
     rows = []
     for src in sorted(by_source):
         v = by_source[src]
-        lo, hi = _mean_ci(v, n=n_boot)
-        rows.append((src, len(v), 100 * mean(v), lo, hi, notes.get(src, "")))
+        lo, hi = _percentiles([row[0] for row in resampled_means([v], n_boot, words)])
+        rows.append((src, len(v), 100 * mean(v), 100 * lo, 100 * hi, notes.get(src, "")))
     return rows
 
 

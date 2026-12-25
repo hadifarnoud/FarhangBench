@@ -10,11 +10,21 @@ import urllib.request
 import zipfile
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
+from farhang import accounts
 from farhang.accounts import AccountError, Accounts
-from farhang.auth import Users, hash_password, user_line, verify_password
+from farhang.auth import hash_password, user_line, verify_password
 from farhang.data import ROOT, load_items
 from farhang.review import ReviewStore, make_handler
+
+
+def setUpModule():
+    """Real hashes at 1 iteration instead of 600,000: these tests are about accounts, not about slowness."""
+    for patch in (mock.patch.object(hash_password, "__defaults__", (None, 1)),
+                  mock.patch.object(accounts, "_DUMMY_HASH", hash_password("dummy", iterations=1))):
+        patch.start()
+        unittest.addModuleCleanup(patch.stop)
 
 
 def basic(name, password):
@@ -32,17 +42,20 @@ class PasswordTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "users"
             path.write_text("# reviewers\n" + user_line("Maryam", "pass-maryam-1") + "\n", encoding="utf-8")
-            users = Users(path)
-            self.assertEqual(users.check(basic("Maryam", "pass-maryam-1")), "maryam")
-            self.assertEqual(users.check(basic("maryam", "pass-maryam-1")), "maryam")  # cached path
-            self.assertIsNone(users.check(basic("maryam", "nope")))
-            self.assertIsNone(users.check(basic("ali", "pass-maryam-1")))
-            self.assertIsNone(users.check("Bearer x"))
+            people = Accounts(None, path)
+
+            def check(authorization):
+                return (people.authenticate(authorization) or {}).get("name")
+            self.assertEqual(check(basic("Maryam", "pass-maryam-1")), "maryam")
+            self.assertEqual(check(basic("maryam", "pass-maryam-1")), "maryam")  # cached path
+            self.assertIsNone(check(basic("maryam", "nope")))
+            self.assertIsNone(check(basic("ali", "pass-maryam-1")))
+            self.assertIsNone(check("Bearer x"))
             path.write_text(user_line("Ali", "pass-ali-123") + "\n", encoding="utf-8")
             import os
             os.utime(path, ns=(1, 1))  # force a different mtime on fast filesystems
-            self.assertIsNone(users.check(basic("maryam", "pass-maryam-1")))  # removed accounts stop working
-            self.assertEqual(users.check(basic("ali", "pass-ali-123")), "ali")
+            self.assertIsNone(check(basic("maryam", "pass-maryam-1")))  # removed accounts stop working
+            self.assertEqual(check(basic("ali", "pass-ali-123")), "ali")
 
 
 class SignedInServerTest(unittest.TestCase):
